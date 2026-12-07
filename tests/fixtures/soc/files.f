@@ -1,0 +1,10 @@
++incdir+rtl/include
+rtl/soc_pkg.sv
+rtl/bus_if.sv
+rtl/fifo.sv
+rtl/channel.sv
+rtl/producer.sv
+rtl/consumer.sv
+rtl/bridge.sv
+rtl/soc_top.sv
+rtl/unused.sv

@@ -1,0 +1,193 @@
+"""SQLite schema and helpers for the slang-scope index."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+
+SCHEMA_VERSION = "2"
+DEFAULT_DB = os.path.join(".slang-scope", "index.db")
+
+SCHEMA = """
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+
+-- Source files that took part in the build.
+CREATE TABLE file(id INTEGER PRIMARY KEY, path TEXT UNIQUE, mtime REAL, size INTEGER);
+
+-- Definitions as written in source: module / interface / program / package.
+CREATE TABLE def(id INTEGER PRIMARY KEY, name TEXT, kind TEXT, file_id INTEGER, line INTEGER,
+                 end_line INTEGER);
+
+-- A body is one unique elaboration of a definition (definition + parameter values).
+-- All instances with identical elaboration share one body. Packages and $unit are bodies too.
+CREATE TABLE body(id INTEGER PRIMARY KEY, def_name TEXT, kind TEXT, canon_path TEXT,
+                  n_inst INTEGER DEFAULT 0);
+
+-- Symbols declared inside a body. rel is the path relative to the body (through generate
+-- blocks). kind: net var param localparam typeparam typedef function task enum ifport.
+-- dir is set for ports: in out inout ref. width is in bits. value is set for params / enums.
+-- overridden = 1 for a parameter whose value was set by the instantiation.
+CREATE TABLE sym(id INTEGER PRIMARY KEY, body_id INTEGER, rel TEXT, name TEXT, kind TEXT,
+                 dir TEXT, type TEXT, width INTEGER, value TEXT, file_id INTEGER, line INTEGER,
+                 overridden INTEGER);
+
+-- Instances directly inside a body (rel goes through generate blocks). child_body is NULL
+-- for a black box (unknown module).
+CREATE TABLE child(id INTEGER PRIMARY KEY, body_id INTEGER, rel TEXT, name TEXT, def_name TEXT,
+                   child_body INTEGER, file_id INTEGER, line INTEGER);
+
+-- Interface port binding of a child, relative to the parent body.
+-- kind: local (ref = rel path of interface instance in parent), port (ref = parent's own
+-- interface port name), abs (ref = absolute path).
+CREATE TABLE child_ifconn(child_id INTEGER, port TEXT, kind TEXT, ref TEXT, modport TEXT);
+
+-- The fully expanded instance tree.
+CREATE TABLE inst(id INTEGER PRIMARY KEY, parent INTEGER, path TEXT UNIQUE, name TEXT,
+                  def_name TEXT, body_id INTEGER, child_id INTEGER, depth INTEGER);
+
+-- Resolved interface port binding per instance: target is the path of the interface instance.
+CREATE TABLE ifconn(inst_id INTEGER, port TEXT, target TEXT, modport TEXT);
+
+-- Processes: always_ff always_comb always_latch always initial final assign gate.
+-- seq = 1 when edge triggered. clock is the event control text.
+CREATE TABLE proc(id INTEGER PRIMARY KEY, body_id INTEGER, kind TEXT, seq INTEGER, clock TEXT,
+                  file_id INTEGER, line INTEGER, end_line INTEGER);
+
+-- One flow per assignment (or per connection of a gate primitive). ctx_id is the innermost
+-- enclosing condition (if / case / loop), NULL when unconditional.
+CREATE TABLE flow(id INTEGER PRIMARY KEY, proc_id INTEGER, body_id INTEGER, file_id INTEGER,
+                  line INTEGER, ctx_id INTEGER);
+
+-- What a flow touches. role: w (written), r (data read), c (control read: an index
+-- expression of the target), k (clock / event of the process).
+-- Target is either sym_id (same body) or foreign: fkind port (fa = interface port name,
+-- fb = member path inside the interface), down (fa = path below this body), abs (fa = path).
+-- lo/hi is the bit range; NULL means the whole symbol.
+CREATE TABLE access(flow_id INTEGER, role TEXT, sym_id INTEGER, fkind TEXT, fa TEXT, fb TEXT,
+                    lo INTEGER, hi INTEGER);
+
+-- Condition contexts form a tree per process. A flow is controlled by the signals of its
+-- ctx and of every ancestor ctx; ctrl holds the signals each level adds (same target
+-- encoding as access).
+CREATE TABLE ctx(id INTEGER PRIMARY KEY, parent INTEGER, proc_id INTEGER, body_id INTEGER);
+CREATE TABLE ctrl(ctx_id INTEGER, sym_id INTEGER, fkind TEXT, fa TEXT, fb TEXT,
+                  lo INTEGER, hi INTEGER);
+
+-- Port connections of a child instance, in the parent body. dir: in out inout ref.
+CREATE TABLE conn(id INTEGER PRIMARY KEY, child_id INTEGER, body_id INTEGER, port TEXT,
+                  dir TEXT, expr TEXT, file_id INTEGER, line INTEGER);
+CREATE TABLE conn_sym(conn_id INTEGER, sym_id INTEGER, fkind TEXT, fa TEXT, fb TEXT,
+                      lo INTEGER, hi INTEGER);
+
+-- Every source occurrence of a symbol. role: r w c p (port connection) x (other).
+CREATE TABLE ref(sym_id INTEGER, file_id INTEGER, line INTEGER, col INTEGER, role TEXT);
+
+CREATE TABLE macro(name TEXT, file_id INTEGER, line INTEGER, params TEXT, body TEXT);
+CREATE TABLE macro_use(name TEXT, file_id INTEGER, line INTEGER);
+CREATE TABLE include(file_id INTEGER, line INTEGER, target TEXT);
+
+CREATE TABLE diag(severity TEXT, code TEXT, message TEXT, file_id INTEGER, line INTEGER,
+                  col INTEGER);
+"""
+
+INDEXES = """
+CREATE INDEX def_name ON def(name);
+CREATE INDEX body_def ON body(def_name);
+CREATE INDEX sym_body ON sym(body_id, rel);
+CREATE INDEX sym_name ON sym(name);
+CREATE INDEX child_body ON child(body_id);
+CREATE INDEX child_def ON child(def_name);
+CREATE INDEX child_ifconn_child ON child_ifconn(child_id);
+CREATE INDEX inst_parent ON inst(parent);
+CREATE INDEX inst_body ON inst(body_id);
+CREATE INDEX inst_def ON inst(def_name);
+CREATE INDEX ifconn_inst ON ifconn(inst_id);
+CREATE INDEX ifconn_target ON ifconn(target);
+CREATE INDEX proc_body ON proc(body_id);
+CREATE INDEX flow_proc ON flow(proc_id);
+CREATE INDEX flow_ctx ON flow(ctx_id);
+CREATE INDEX ctx_parent ON ctx(parent);
+CREATE INDEX ctrl_ctx ON ctrl(ctx_id);
+CREATE INDEX ctrl_sym ON ctrl(sym_id);
+CREATE INDEX ctrl_foreign ON ctrl(fkind, fa, fb);
+CREATE INDEX access_flow ON access(flow_id);
+CREATE INDEX access_sym ON access(sym_id, role);
+CREATE INDEX access_foreign ON access(fkind, fa, fb);
+CREATE INDEX conn_child ON conn(child_id);
+CREATE INDEX conn_sym_conn ON conn_sym(conn_id);
+CREATE INDEX conn_sym_sym ON conn_sym(sym_id);
+CREATE INDEX conn_sym_foreign ON conn_sym(fkind, fa, fb);
+CREATE INDEX ref_sym ON ref(sym_id);
+CREATE INDEX macro_name ON macro(name);
+CREATE INDEX macro_use_name ON macro_use(name);
+CREATE INDEX include_target ON include(target);
+"""
+
+
+class IndexError_(Exception):
+    """A problem with the index that the user can act on."""
+
+
+def create(path: str) -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    con = sqlite3.connect(tmp)
+    con.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;")
+    con.executescript(SCHEMA)
+    return con
+
+
+def finish(con: sqlite3.Connection, path: str) -> None:
+    con.executescript(INDEXES)
+    con.execute("ANALYZE")
+    con.commit()
+    con.close()
+    os.replace(path + ".tmp", path)
+
+
+def find_db(path: str | None) -> str:
+    """Locate the index: explicit path, $SLANG_SCOPE_DB, or search upwards from cwd."""
+    if path:
+        return path
+    env = os.environ.get("SLANG_SCOPE_DB")
+    if env:
+        return env
+    d = os.getcwd()
+    while True:
+        cand = os.path.join(d, DEFAULT_DB)
+        if os.path.exists(cand):
+            return cand
+        parent = os.path.dirname(d)
+        if parent == d:
+            return DEFAULT_DB
+        d = parent
+
+
+def open_ro(path: str | None) -> sqlite3.Connection:
+    path = find_db(path)
+    if not os.path.exists(path):
+        raise IndexError_(f"no index at {path}: run `slang-scope build <slang args>` first")
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    ver = con.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+    if ver is None or ver[0] != SCHEMA_VERSION:
+        raise IndexError_(f"index {path} was built by another version: rebuild it")
+    return con
+
+
+def stale_files(con: sqlite3.Connection, limit: int = 3) -> list[str]:
+    """Source files that changed (or vanished) after the index was built."""
+    out = []
+    for path, mtime, size in con.execute("SELECT path, mtime, size FROM file"):
+        try:
+            st = os.stat(path)
+        except OSError:
+            out.append(path)
+        else:
+            if st.st_mtime != mtime or st.st_size != size:
+                out.append(path)
+        if len(out) >= limit:
+            break
+    return out
