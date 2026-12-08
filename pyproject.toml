@@ -5,6 +5,8 @@ description = "Cscope-style indexed RTL exploration for AI agents, built on slan
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Saku Rantamäki" }]
 dependencies = ["pyslang>=12.2"]
 
 [project.optional-dependencies]

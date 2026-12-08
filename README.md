@@ -293,3 +293,7 @@ takes about a second.
 - Class-based testbench code is indexed as declarations only. Checkers are inlined into the
   instance that contains them. A parameter set by `defparam` has the right value but is not
   marked as overridden.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Copyright (c) 2026 Saku Rantamäki.
