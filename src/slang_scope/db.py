@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 DEFAULT_DB = os.path.join(".slang-scope", "index.db")
 
 SCHEMA = """
@@ -27,14 +27,27 @@ CREATE TABLE body(id INTEGER PRIMARY KEY, def_name TEXT, kind TEXT, canon_path T
 -- blocks). kind: net var param localparam typeparam typedef function task enum ifport.
 -- dir is set for ports: in out inout ref. width is in bits. value is set for params / enums.
 -- overridden = 1 for a parameter whose value was set by the instantiation.
+-- type_id is set when the signal has structure (a vector, an array, a struct): see type.
 CREATE TABLE sym(id INTEGER PRIMARY KEY, body_id INTEGER, rel TEXT, name TEXT, kind TEXT,
                  dir TEXT, type TEXT, width INTEGER, value TEXT, file_id INTEGER, line INTEGER,
-                 overridden INTEGER);
+                 overridden INTEGER, type_id INTEGER);
+
+-- Shape of signal types, to turn a select such as sig[2].data[7:4] into the bit range that
+-- access / conn_sym rows use (bit 0 = least significant bit of the whole signal), and back.
+-- kind p: packed array or vector, index `right` is at bit 0. kind u: unpacked array, index
+-- `left` is at bit 0. kind s: struct or union, members in field. elem is the type of one
+-- element (NULL: a single bit, or something without structure). width is in bits.
+CREATE TABLE type(id INTEGER PRIMARY KEY, kind TEXT, left INTEGER, right INTEGER,
+                  elem INTEGER, width INTEGER);
+-- Direct members of a struct / union type: bit range inside it and the member's own type.
+CREATE TABLE field(type_id INTEGER, name TEXT, lo INTEGER, hi INTEGER, ftype INTEGER);
 
 -- Instances directly inside a body (rel goes through generate blocks). child_body is NULL
--- for a black box (unknown module).
+-- for a black box (unknown module). bind is set for an instance that a bind directive put
+-- there: the target of the directive as written (a module name or an instance path); file
+-- and line are then those of the directive.
 CREATE TABLE child(id INTEGER PRIMARY KEY, body_id INTEGER, rel TEXT, name TEXT, def_name TEXT,
-                   child_body INTEGER, file_id INTEGER, line INTEGER);
+                   child_body INTEGER, file_id INTEGER, line INTEGER, bind TEXT);
 
 -- Interface port binding of a child, relative to the parent body.
 -- kind: local (ref = rel path of interface instance in parent), port (ref = parent's own
@@ -48,15 +61,17 @@ CREATE TABLE inst(id INTEGER PRIMARY KEY, parent INTEGER, path TEXT UNIQUE, name
 -- Resolved interface port binding per instance: target is the path of the interface instance.
 CREATE TABLE ifconn(inst_id INTEGER, port TEXT, target TEXT, modport TEXT);
 
--- Processes: always_ff always_comb always_latch always initial final assign gate.
+-- Processes: always_ff always_comb always_latch always initial final assign gate alias task
+-- function, and the module level assertions assert assume cover (their flows write nothing).
 -- seq = 1 when edge triggered. clock is the event control text.
 CREATE TABLE proc(id INTEGER PRIMARY KEY, body_id INTEGER, kind TEXT, seq INTEGER, clock TEXT,
                   file_id INTEGER, line INTEGER, end_line INTEGER);
 
--- One flow per assignment (or per connection of a gate primitive). ctx_id is the innermost
+-- One flow per assignment (or per connection of a gate primitive, or per assertion: a flow
+-- of kind assert / assume / cover reads signals and writes none). ctx_id is the innermost
 -- enclosing condition (if / case / loop), NULL when unconditional.
 CREATE TABLE flow(id INTEGER PRIMARY KEY, proc_id INTEGER, body_id INTEGER, file_id INTEGER,
-                  line INTEGER, ctx_id INTEGER);
+                  line INTEGER, ctx_id INTEGER, kind TEXT);
 
 -- What a flow touches. role: w (written), r (data read), c (control read: an index
 -- expression of the target), k (clock / event of the process).
@@ -76,8 +91,12 @@ CREATE TABLE ctrl(ctx_id INTEGER, sym_id INTEGER, fkind TEXT, fa TEXT, fb TEXT,
 -- Port connections of a child instance, in the parent body. dir: in out inout ref.
 CREATE TABLE conn(id INTEGER PRIMARY KEY, child_id INTEGER, body_id INTEGER, port TEXT,
                   dir TEXT, expr TEXT, file_id INTEGER, line INTEGER);
+-- conn_sym: the signals in the connection expression. off is the bit of the port that bit
+-- lo of the signal connects to; NULL when the expression does not map bit for bit (anything
+-- but a select or a concatenation of selects), in which case a trace has to assume that
+-- every bit of the port depends on every bit of the signal.
 CREATE TABLE conn_sym(conn_id INTEGER, sym_id INTEGER, fkind TEXT, fa TEXT, fb TEXT,
-                      lo INTEGER, hi INTEGER);
+                      lo INTEGER, hi INTEGER, off INTEGER);
 
 -- Every source occurrence of a symbol. role: r w c p (port connection) x (other).
 CREATE TABLE ref(sym_id INTEGER, file_id INTEGER, line INTEGER, col INTEGER, role TEXT);
@@ -95,6 +114,7 @@ CREATE INDEX def_name ON def(name);
 CREATE INDEX body_def ON body(def_name);
 CREATE INDEX sym_body ON sym(body_id, rel);
 CREATE INDEX sym_name ON sym(name);
+CREATE INDEX field_type ON field(type_id);
 CREATE INDEX child_body ON child(body_id);
 CREATE INDEX child_def ON child(def_name);
 CREATE INDEX child_ifconn_child ON child_ifconn(child_id);

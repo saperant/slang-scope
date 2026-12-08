@@ -7,11 +7,14 @@ requires-python = ">=3.11"
 license = "MIT"
 dependencies = ["pyslang>=12.2"]
 
+[project.optional-dependencies]
+graph = ["networkx>=3"]
+
 [project.scripts]
 slang-scope = "slang_scope.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["pytest>=8", "ruff>=0.6", "networkx>=3"]
 
 [build-system]
 requires = ["hatchling"]

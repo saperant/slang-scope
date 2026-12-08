@@ -43,6 +43,8 @@ def parser() -> argparse.ArgumentParser:
 
     name = (("name",), {})
     clocks = (("--clocks",), dict(action="store_true", help="also follow clock / event uses"))
+    no_binds = (("--no-binds",), dict(action="store_true",
+                                      help="leave out instances created by bind directives"))
     add("status", "what the index holds and whether it is stale")
     add("files", "source files and what they define",
         (("pattern",), dict(nargs="?")))
@@ -57,22 +59,46 @@ def parser() -> argparse.ArgumentParser:
     add("insts", "where a module is instantiated, with resolved parameters", name)
     add("tree", "instance hierarchy",
         (("path",), dict(nargs="?")),
-        (("--depth",), dict(type=int, default=3)))
+        (("--depth",), dict(type=int, default=3, help="levels to show (default 3)")))
+    add("binds", "bind directives and the instances they created",
+        (("pattern",), dict(nargs="?", help="module bound, bind target, name of the bound "
+                                            "instance, or a full instance path (what is "
+                                            "bound in it and below)")))
     add("show", "summary of an instance (parameters, port connections) or a signal", name)
     add("outline", "ports, parameters, signals, processes and children of a module, "
                    "the contents of a package, or the definitions in a file", name)
-    add("drivers", "what assigns a signal: one step back, across the hierarchy", name, clocks)
-    add("loads", "what reads a signal: one step forward, across the hierarchy", name, clocks)
+    add("drivers", "what assigns a signal: one step back, across the hierarchy", name, clocks,
+        no_binds)
+    add("loads", "what reads a signal: one step forward, across the hierarchy", name, clocks,
+        no_binds)
     cone = [
-        name, clocks,
-        (("--depth",), dict(type=int, default=6)),
+        name, clocks, no_binds,
+        (("--depth",), dict(type=int, default=6, help="levels to expand (default 6)")),
         (("--through-regs",), dict(action="store_true", help="do not stop at registers")),
         (("--data-only",), dict(action="store_true", help="ignore control dependencies")),
     ]
     add("fanin", "cone of logic that drives a signal, up to registers", *cone)
     add("fanout", "cone of logic that a signal drives, up to registers", *cone)
     add("path", "shortest data-flow path between two signals",
-        (("src",), {}), (("dst",), {}), clocks)
+        (("src",), {}), (("dst",), {}), clocks, no_binds,
+        (("--avoid",), dict(action="append", metavar="SIGNAL",
+                            help="do not pass through this signal (repeatable)")),
+        (("--data-only",), dict(action="store_true",
+                                help="follow values only, not conditions and indexes")))
+    add("asserts", "assertions, assumptions and covers below an instance, and what they read",
+        (("root",), dict(nargs="?", help="instance path or module (default: whole design)")))
+    add("regs", "flops and latches below an instance, with clock and asynchronous reset",
+        (("root",), dict(nargs="?", help="instance path or module (default: whole design)")),
+        (("--roots",), dict(action="store_true",
+                            help="follow each clock / reset back through ports and plain "
+                                 "assigns to where it is generated")), no_binds)
+    add("graph", "signal-flow edges of an instance subtree, for graph tools (networkx)",
+        (("root",), dict(nargs="?", help="instance path (default: whole design)")),
+        (("--format",), dict(choices=["edges", "json"], default="edges",
+                             help="edges: src<TAB>dst<TAB>role<TAB>kind<TAB>file:line; "
+                                  "json: networkx node-link data")),
+        (("--bits",), dict(action="store_true", help="keep bit ranges as separate nodes")),
+        clocks, no_binds)
     add("macros", "definition and uses of a macro", name)
     add("includes", "who includes a file, or what a file includes", name)
     add("sql", "run a read-only SQL query on the index", (("statement",), {}))
@@ -90,14 +116,22 @@ def run(argv: list[str]) -> int:
 
         args = argv[1:]
         db_path = db.DEFAULT_DB
-        if args[:1] == ["--db"] and len(args) > 1:
-            db_path, args = args[1], args[2:]
+        check = False
+        while args[:1] in (["--db"], ["--self-check"]):
+            if args[0] == "--self-check":
+                check, args = True, args[1:]
+            elif len(args) > 1:
+                db_path, args = args[1], args[2:]
+            else:
+                break
         if not args or args in (["-h"], ["--help"]):
-            print("usage: slang-scope build [--db FILE] <slang arguments>\n"
-                  "       e.g. slang-scope build -f files.f --top soc_top", file=sys.stderr)
+            print("usage: slang-scope build [--db FILE] [--self-check] <slang arguments>\n"
+                  "       e.g. slang-scope build -f files.f --top soc_top\n"
+                  "       --self-check compares the indexed drivers of every signal with "
+                  "slang's own analysis", file=sys.stderr)
             return 2
         try:
-            stats = index.build(args, db_path)
+            stats = index.build(args, db_path, check=check)
         except index.BuildError as ex:
             print(f"slang-scope: build failed: {ex}", file=sys.stderr)
             return 1
@@ -109,8 +143,17 @@ def run(argv: list[str]) -> int:
               f"slang reported {stats['errors']} errors, {stats['warnings']} warnings")
         n_missing = len(stats["load_problems"].splitlines())
         if n_missing:
-            print(f"warning: {n_missing} inputs could not be loaded; the index covers the rest")
-        if int(stats["errors"]):
+            first = stats["load_problems"].splitlines()[0].removeprefix("error: ")
+            print(f"warning: {n_missing} inputs could not be loaded; the index covers the rest "
+                  f"(first: {first}; all of them in `slang-scope status`)")
+        if check:
+            print("self-check: " + stats["selfcheck"])
+            for line in stats["selfcheck_examples"].splitlines()[:12]:
+                print("  " + line)
+        if not int(stats["instances"]):
+            print("warning: nothing was elaborated, so there is no hierarchy and no signal "
+                  "flow to query (is --top right? see `slang-scope diags`)")
+        elif int(stats["errors"]):
             print("the index is usable despite the errors; see `slang-scope diags --errors`")
         return 0
 
@@ -133,17 +176,28 @@ def run(argv: list[str]) -> int:
             query.insts(ix, out, a.name)
         elif c == "tree":
             query.tree(ix, out, a.path, a.depth)
+        elif c == "binds":
+            query.binds(ix, out, a.pattern)
         elif c == "show":
             query.show(ix, out, a.name)
         elif c == "outline":
             query.outline(ix, out, a.name)
         elif c in ("drivers", "loads"):
-            query.trace_step(ix, out, a.name, c == "loads", a.clocks)
+            query.trace_step(ix, out, a.name, c == "loads", a.clocks, a.no_binds)
         elif c in ("fanin", "fanout"):
             query.trace_cone(ix, out, a.name, c == "fanout", a.depth, a.through_regs,
-                             a.data_only, a.clocks)
+                             a.data_only, a.clocks, a.no_binds)
         elif c == "path":
-            query.trace_path(ix, out, a.src, a.dst, a.clocks)
+            query.trace_path(ix, out, a.src, a.dst, a.clocks, a.avoid, a.no_binds,
+                             a.data_only)
+        elif c == "asserts":
+            query.asserts(ix, out, a.root)
+        elif c == "regs":
+            query.regs(ix, out, a.root, a.roots, a.no_binds)
+        elif c == "graph":
+            if a.limit == 60:
+                out.limit = 0  # a cut graph is of no use: all edges unless --limit is given
+            query.graph(ix, out, a.root, a.format, a.clocks, a.no_binds, a.bits)
         elif c == "macros":
             query.macros(ix, out, a.name)
         elif c == "includes":

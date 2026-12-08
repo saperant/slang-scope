@@ -8,7 +8,7 @@ import re
 import sqlite3
 
 from . import db
-from .core import Index, Inst, Node, QueryError, Sym, bits_text, like
+from .core import Index, Inst, Node, QueryError, Sym, like
 from .trace import Edge, SearchLimit, Tracer
 
 ROLE_TEXT = {"r": "read", "w": "write", "c": "ctrl", "k": "clock", "p": "port", "x": "use"}
@@ -24,6 +24,7 @@ class Output:
         self.items: list[tuple[str, str, dict | None]] = []
         self.n_rows = 0
         self.notes: list[str] = []
+        self.raw: str | None = None  # a complete document to print as it is
 
     def head(self, text: str) -> None:
         self.items.append(("head", text, None))
@@ -43,6 +44,8 @@ class Output:
 
     def render(self) -> str:
         hidden = self.n_rows - self.limit if self.limit and self.n_rows > self.limit else 0
+        if self.raw is not None:
+            return self.raw
         if self.as_json:
             doc = {"results": [d for kind, _, d in self.items if kind == "row"]}
             if hidden:
@@ -78,27 +81,40 @@ def status(ix: Index, out: Output) -> None:
              f"(see `slang-scope diags`)")
     problems = m("load_problems").splitlines()
     if problems:
-        out.head(f"INCOMPLETE: slang could not load {len(problems)} inputs, e.g. "
-                 + problems[0].removeprefix("error: "))
+        out.head(f"INCOMPLETE: slang could not load {len(problems)} inputs:")
+        for p in problems[:10]:
+            out.head("  " + p.removeprefix("error: "))
+        if len(problems) > 10:
+            out.head(f"  ... +{len(problems) - 10} more")
     n_bb = ix.one("SELECT count(*) FROM child WHERE child_body IS NULL")[0]
     if n_bb:
         names = ix.q("SELECT def_name, count(*) FROM child WHERE child_body IS NULL "
                      "GROUP BY def_name ORDER BY 2 DESC LIMIT 8")
         out.head(f"black boxes (unknown modules): {n_bb} instantiation sites: "
                  + ", ".join(f"{r[0]} x{r[1]}" for r in names))
+    n_bind = ix.one("SELECT count(DISTINCT file_id || ':' || line), count(*) FROM child "
+                    "WHERE bind IS NOT NULL")
+    if n_bind[1]:
+        n_inst = ix.one("SELECT count(*) FROM inst i JOIN child c ON c.id=i.child_id "
+                        "WHERE c.bind IS NOT NULL")[0]
+        out.head(f"binds: {n_bind[0]} directives created {n_inst} instances "
+                 "(see `slang-scope binds`)")
     unused = ix.q("SELECT name FROM def d WHERE kind!='package' AND NOT EXISTS "
                   "(SELECT 1 FROM body b WHERE b.def_name=d.name) ORDER BY name")
     if unused:
         out.head(f"not elaborated (outside every top): {len(unused)} definitions, e.g. "
                  + ", ".join(r[0] for r in unused[:6]))
+    if int(m("dead_branches", "0")):
+        out.head(f"{m('dead_branches')} if-branches left out: their condition is constant in "
+                 "that elaboration (a parameter), so the code in them does not exist there")
+    if m("selfcheck"):
+        out.head("self-check: " + m("selfcheck"))
     warns = m("index_warnings")
     if warns:
         out.head(f"index warnings: {len(warns.splitlines())}; first: {warns.splitlines()[0]}")
     stale = db.stale_files(ix.con)
     if stale:
         out.head(f"STALE: sources changed since the build, e.g. {stale[0]}: rebuild")
-    for kind, n in ix.q("SELECT severity, count(*) FROM diag GROUP BY 1"):
-        out.row(f"diag {kind}: {n}", severity=kind, count=n)
 
 
 def tops_text(ix: Index, limit: int = 8) -> str:
@@ -266,24 +282,30 @@ def refs(ix: Index, out: Output, name: str, role: str | None) -> None:
     op, val = like(name)
     if not role:
         sites: dict[tuple, list] = {}
-        for dn, rel, bid, cb, fid, line in ix.q(
-                f"SELECT def_name, rel, body_id, child_body, file_id, line FROM child "
-                f"WHERE def_name {op} ? ORDER BY file_id, line, id", (val,)):
-            sites.setdefault((fid, line, dn, bid), []).append((rel, cb))
-        for (fid, line, dn, bid), members in sites.items():
-            rel, cb = members[0]
+        for dn, rel, bid, cb, fid, line, bind in ix.q(
+                f"SELECT c.def_name, c.rel, c.body_id, c.child_body, c.file_id, c.line, c.bind "
+                f"FROM child c JOIN body b ON b.id=c.body_id "
+                f"WHERE c.def_name {op} ? ORDER BY c.file_id, c.line, b.def_name, c.id", (val,)):
             parent = ix.one("SELECT def_name FROM body WHERE id=?", (bid,))[0]
+            sites.setdefault((fid, line, dn, parent, bind), []).append((rel, cb))
+        for (fid, line, dn, parent, bind), members in sites.items():
+            rel, cb = members[0]
             params = ix.params_text(cb, 4)
-            out.row(f"{ix.at(fid, line)}: inst  {dn} {rel} in {parent}"
+            role = "bind " if bind else "inst "
+            out.row(f"{ix.at(fid, line)}: {role} {dn} {rel} in {parent}"
                     + (f" (+{len(members) - 1} more from this line)" if len(members) > 1 else "")
                     + (f"  [{params}]" if params else ""),
-                    file=ix.file(fid), line=line, role="inst", module=dn, parent=parent,
+                    file=ix.file(fid), line=line, role=role.strip(), module=dn, parent=parent,
                     count=len(members))
         for _n, fid, line in ix.q(
                 f"SELECT name, file_id, line FROM macro_use WHERE name {op} ? "
                 "ORDER BY file_id, line", (val,)):
             out.row(f"{ix.at(fid, line)}: macro {ix.src(fid, line)}",
                     file=ix.file(fid), line=line, role="macro")
+    if out.n_rows and any(s.kind not in ("net", "var") for s in syms):
+        out.note("note: only elaborated code is listed. Uses in generate branches that are "
+                 "off, in modules outside the tops and in files outside the build are missing: "
+                 "complete the list with a text search if you need every use")
     if not out.n_rows:
         if syms:
             raise QueryError(f"'{name}' is declared but the index holds no references to it "
@@ -311,16 +333,24 @@ def insts(ix: Index, out: Output, name: str) -> None:
                              f"({tops_text(ix)})")
         raise QueryError(f"no instance or module matches '{name}'")
     bodies = {i.body_id for i in found if i.body_id is not None}
-    out.head(f"{len(found)} instances, {len(bodies)} distinct elaborations")
+    psets = {tuple((p.name, p.value) for p in ix.params(b)) for b in bodies}
+    head = f"{len(found)} instances, {len(bodies)} distinct elaborations"
+    if len(psets) != len(bodies):
+        head += (f", {len(psets)} distinct parameter sets (elaborations also differ by "
+                 "interface bindings and hierarchical references)")
+    out.head(head)
     for i in found:
-        fid, line = (None, None)
+        fid, line, bind = (None, None, None)
         if i.child_id is not None:
-            fid, line = ix.one("SELECT file_id, line FROM child WHERE id=?", (i.child_id,))
+            fid, line, bind = ix.one("SELECT file_id, line, bind FROM child WHERE id=?",
+                                     (i.child_id,))
         params = ix.params_text(i.body_id)
         where = f"{ix.at(fid, line)}: " if line else ""
         out.row(f"{where}{i.path}  {i.def_name}" + (f"  [{params}]" if params else "")
-                + ("  (black box)" if i.body_id is None else ""),
+                + ("  (black box)" if i.body_id is None else "")
+                + (f"  (bind {bind})" if bind else ""),
                 path=i.path, module=i.def_name, body=i.body_id, file=ix.file(fid), line=line,
+                bind=bind,
                 params={p.name: p.value for p in ix.params(i.body_id)})
 
 
@@ -362,11 +392,14 @@ def tree(ix: Index, out: Output, path: str | None, depth: int) -> None:
             text += f"  [{params}]"
         if inst.body_id is None:
             text += "  (black box)"
+        bind = ix.bind_of(inst)
+        if bind:
+            text += "  (bind)"
         cut = level >= depth and below
         if cut:
             text += f"  (+{below} below)"
         out.row(text, path=inst.path, module=inst.def_name, depth=level, count=mult,
-                below=below)
+                below=below, bind=bind)
         if cut or out.full:
             return
         kids = [Inst(*r) for r in ix.q("SELECT * FROM inst WHERE parent=? ORDER BY id",
@@ -391,6 +424,46 @@ def tree(ix: Index, out: Output, path: str | None, depth: int) -> None:
         emit(r, r.path, 0, 1)
 
 
+def binds(ix: Index, out: Output, pattern: str | None) -> None:
+    """Bind directives: what was bound where, and the instances that came out of it."""
+    sites: dict[tuple, list[int]] = {}
+    # an instance path: what is bound in that instance and below it
+    under = None
+    scope = ix.inst_by_path(pattern) if pattern else None
+    if scope is not None:
+        under = {r[0] for r in ix.q(
+            "SELECT i.child_id FROM inst i JOIN child c ON c.id=i.child_id "
+            "WHERE c.bind IS NOT NULL AND substr(i.path, 1, ?) = ?",
+            (len(scope.path) + 1, scope.path + "."))}
+    for cid, fid, line, bind, dn, name, cb in ix.q(
+            "SELECT id, file_id, line, bind, def_name, name, child_body FROM child "
+            "WHERE bind IS NOT NULL ORDER BY file_id, line, id"):
+        if pattern and under is None and not (
+                _glob(pattern, dn) or _glob(pattern, bind.split()[0]) or _glob(pattern, name)):
+            continue
+        if under is not None and cid not in under:
+            continue
+        sites.setdefault((fid, line, bind, dn, name, cb is None), []).append(cid)
+    if not sites:
+        if pattern:
+            raise QueryError(f"no bind directive matches '{pattern}' (give the module "
+                             "bound, the bind target, the name of the bound instance, or "
+                             "the full path of an instance to see what is bound below it)")
+        out.note("(no bind directive took effect in this design)")
+        return
+    for (fid, line, bind, dn, name, blackbox), cids in sites.items():
+        marks = ",".join("?" * len(cids))
+        paths = [r[0] for r in ix.q(
+            f"SELECT path FROM inst WHERE child_id IN ({marks}) ORDER BY path", tuple(cids))
+            if scope is None or r[0].startswith(scope.path + ".")]
+        shown = ", ".join(paths[:3]) + (f", +{len(paths) - 3} more" if len(paths) > 3 else "")
+        out.row(f"{ix.at(fid, line)}: bind {bind}  {dn} {name}"
+                + ("  (black box)" if blackbox else "")
+                + f"  -> {len(paths)} instances: {shown}",
+                file=ix.file(fid), line=line, target=bind, module=dn, name=name,
+                instances=paths, blackbox=blackbox)
+
+
 # ----------------------------------------------------------------- show/outline
 
 
@@ -413,7 +486,9 @@ def show_instance(ix: Index, out: Output, inst: Inst) -> None:
                      f"(see `insts {inst.def_name}`)")
     if inst.child_id is not None:
         fid, line = ix.one("SELECT file_id, line FROM child WHERE id=?", (inst.child_id,))
-        out.head(f"instantiated at {ix.at(fid, line)}")
+        bind = ix.bind_of(inst)
+        out.head(f"bound by `bind {bind}` at {ix.at(fid, line)}" if bind
+                 else f"instantiated at {ix.at(fid, line)}")
     for p in ix.params(inst.body_id):
         out.row(f"  param {p.name} = {p.value}" + ("  (set by instantiation)" if p.overridden
                                                     else ""),
@@ -444,21 +519,26 @@ def show_instance(ix: Index, out: Output, inst: Inst) -> None:
             out.row(f"  ?     {port}  <= {expr}", kind="port", name=port, connection=expr)
 
 
+WIDENED = "[widened]"
+
+
 def edge_text(ix: Index, e: Edge) -> str:
     if e.kind in ("port", "blackbox"):
-        return f"{ix.at(e.file_id, e.line)}: port {e.detail}"
+        return (f"{ix.at(e.file_id, e.line)}: {'bind ' if e.bound else ''}port {e.detail}"
+                + (f"  {WIDENED}" if e.widened else ""))
     clock = f" @({e.clock})" if e.clock else ""
     return f"{ix.at(e.file_id, e.line)}: {e.kind}{clock}: {ix.src(e.file_id, e.line, 90)}"
 
 
-def short(node: Node, home: Node | None) -> str:
+def short(ix: Index, node: Node, home: Node | None) -> str:
     """Label of a node; relative (leading dot) when it sits in the same instance as home."""
     if home is not None and node.inst.id == home.inst.id:
-        return "." + node.sym.rel + bits_text(node.lo, node.hi, node.sym.width)
-    return node.label()
+        return "." + node.sym.rel + ix.bits(node)
+    return ix.label(node)
 
 
-def ends_text(e: Edge, forward: bool, home: Node | None = None, per: int = 10) -> list[str]:
+def ends_text(ix: Index, e: Edge, forward: bool, home: Node | None = None,
+              per: int = 10) -> list[str]:
     lines = []
     names = {"r": "data", "c": "ctrl", "k": "clock"}
     if forward:
@@ -466,8 +546,8 @@ def ends_text(e: Edge, forward: bool, home: Node | None = None, per: int = 10) -
     for role in ("r", "c", "k"):
         labels = []
         for r, n in e.ends:
-            if r == role and short(n, home) not in labels:
-                labels.append(short(n, home))
+            if r == role and short(ix, n, home) not in labels:
+                labels.append(short(ix, n, home))
         if role == "r":
             labels += [f"{u} (unresolved)" for u in e.unresolved]
         if labels:
@@ -479,7 +559,7 @@ def ends_text(e: Edge, forward: bool, home: Node | None = None, per: int = 10) -
 def signal_head(ix: Index, node: Node) -> str:
     s = node.sym
     kind = f"{s.dir} port" if s.dir else s.kind
-    text = f"{node.label()}  {kind} {s.type or ''}".rstrip()
+    text = f"{ix.label(node)}  {kind} {s.type or ''}".rstrip()
     return f"{text}  in {node.inst.def_name}, declared {ix.at(s.file_id, s.line)}"
 
 
@@ -538,26 +618,29 @@ def outline_body(ix: Index, out: Output, name: str, body_id: int, n_bodies: int)
                 type=s.type, line=s.line)
     for pid, kind, clock, _fid, line, end in ix.q(
             "SELECT id, kind, clock, file_id, line, end_line FROM proc WHERE body_id=? "
-            "AND kind NOT IN ('assign','gate') ORDER BY file_id, line", (body_id,)):
+            "AND kind NOT IN ('assign','gate','alias') ORDER BY file_id, line", (body_id,)):
         written = ix.q("SELECT DISTINCT s.rel FROM flow f JOIN access a ON a.flow_id=f.id "
                        "JOIN sym s ON s.id=a.sym_id WHERE f.proc_id=? AND a.role='w' LIMIT 9",
                        (pid,))
         names = " ".join(w[0] for w in written[:8]) + (" ..." if len(written) > 8 else "")
         clock_text = f" @({clock})" if clock else ""
-        out.row(f"  {kind}{clock_text} :{line}-{end}  writes: {names}",
+        does = f"  writes: {names}" if names else ""
+        out.row(f"  {kind}{clock_text} :{line}-{end}{does}",
                 kind=kind, line=line, end_line=end, clock=clock,
                 writes=[w[0] for w in written])
-    n_assign = ix.one("SELECT count(*) FROM proc WHERE body_id=? AND kind IN ('assign','gate')",
-                      (body_id,))[0]
+    n_assign = ix.one("SELECT count(*) FROM proc WHERE body_id=? "
+                      "AND kind IN ('assign','gate','alias')", (body_id,))[0]
     if n_assign:
         out.row(f"  {n_assign} continuous assignments / gates", kind="assigns", count=n_assign)
-    for rel, dn, cb, line in ix.q(
-            "SELECT rel, def_name, child_body, line FROM child WHERE body_id=? ORDER BY id",
-            (body_id,)):
+    for rel, dn, cb, fid, line, bind in ix.q(
+            "SELECT rel, def_name, child_body, file_id, line, bind FROM child WHERE body_id=? "
+            "ORDER BY id", (body_id,)):
         params = ix.params_text(cb, 4)
-        out.row(f"  inst {rel}  {dn}" + (f"  [{params}]" if params else "")
-                + ("  (black box)" if cb is None else "") + f"  :{line}",
-                kind="inst", name=rel, module=dn, line=line)
+        where = f"  bound at {ix.at(fid, line)}" if bind else f"  :{line}"
+        out.row(f"  {'bind' if bind else 'inst'} {rel}  {dn}" + (f"  [{params}]" if params else "")
+                + ("  (black box)" if cb is None else "") + where,
+                kind="bind" if bind else "inst", name=rel, module=dn, line=line,
+                file=ix.file(fid))
 
 
 def outline(ix: Index, out: Output, name: str) -> None:
@@ -604,17 +687,18 @@ def outline(ix: Index, out: Output, name: str) -> None:
 # -------------------------------------------------------------------- tracing
 
 
-def trace_step(ix: Index, out: Output, spec: str, forward: bool, clocks: bool) -> None:
+def trace_step(ix: Index, out: Output, spec: str, forward: bool, clocks: bool,
+               no_binds: bool = False) -> None:
     node, note = ix.one_signal(spec)
-    tr = Tracer(ix)
+    tr = Tracer(ix, skip_binds=no_binds)
     out.head(signal_head(ix, node))
     edges = tr.loads(node, clocks=clocks) if forward else tr.drivers(node, clocks=clocks)
     for e in edges:
-        lines = [edge_text(ix, e)] + ends_text(e, forward, node)
+        lines = [edge_text(ix, e)] + ends_text(ix, e, forward, node)
         out.row("\n".join(lines), file=ix.file(e.file_id), line=e.line, kind=e.kind,
                 clock=e.clock, detail=e.detail or None,
-                ends=[{"role": r, "signal": n.label()} for r, n in e.ends],
-                unresolved=e.unresolved)
+                ends=[{"role": r, "signal": ix.label(n)} for r, n in e.ends],
+                unresolved=e.unresolved, widened=e.widened)
     if not edges:
         s = node.sym
         if forward:
@@ -626,6 +710,8 @@ def trace_step(ix: Index, out: Output, spec: str, forward: bool, clocks: bool) -
         out.note(f"({what})")
     if any(n.inst.id == node.inst.id for e in edges for _, n in e.ends):
         out.note(f"(.name is relative to {node.inst.path})")
+    if any(e.widened for e in edges):
+        out.note(WIDENED_NOTE)
     n_clk = tr.clocked_count(node)
     if forward and n_clk and not clocks:
         out.note(f"note: also clocks {n_clk} assignments (add --clocks to list them)")
@@ -633,37 +719,47 @@ def trace_step(ix: Index, out: Output, spec: str, forward: bool, clocks: bool) -
         out.note(note)
 
 
+WIDENED_NOTE = (f"note: {WIDENED} the connection is an expression, so the bit range could not "
+                "be followed through it: the far side is the whole signal")
+
 STATE_TEXT = {
-    "seen": "(seen above)", "reg": "[reg]", "depth": "[...]", "input": "[primary input]",
+    "seen": "[shown above]", "reg": "[reg]", "regthru": "[reg]", "depth": "[...]",
+    "input": "[primary input]",
     "output": "[primary output]", "end": "[end]", "const": "", "unresolved": "(unresolved)",
     "limit": "[node limit]", "blackbox": "",
 }
 
 
 def trace_cone(ix: Index, out: Output, spec: str, forward: bool, depth: int,
-               through_regs: bool, data_only: bool, clocks: bool) -> None:
+               through_regs: bool, data_only: bool, clocks: bool,
+               no_binds: bool = False) -> None:
     node, note = ix.one_signal(spec)
-    tr = Tracer(ix)
+    tr = Tracer(ix, skip_binds=no_binds)
     out.head(signal_head(ix, node))
     arrows = ARROW_FWD if forward else ARROW
-    n_seen = 0
+    widened = False
+    n_cut = 0
     for level, role, nxt, e, state in tr.cone(
             node, forward=forward, depth=depth, through_regs=through_regs,
-            data_only=data_only, clocks=clocks, max_nodes=max(out.limit * 4, 400)):
-        if state == "seen":
-            n_seen += 1
-            continue
+            data_only=data_only, clocks=clocks,
+            max_nodes=max(out.limit * 4, 400) if out.limit else 200_000):
         pad = "  " * (level + 1)
-        where = f"{ix.at(e.file_id, e.line)} {e.kind}"
-        if nxt is None:
+        where = f"{ix.at(e.file_id, e.line)} {'bind ' if e.bound else ''}{e.kind}"
+        if state == "check":
+            label = f"({e.kind}) {ix.src(e.file_id, e.line, 70)}"
+        elif nxt is None:
             label = "(constant)"
         elif isinstance(nxt, str):
             label = nxt
         else:
-            label = nxt.label()
+            label = ix.label(nxt)
         tag = STATE_TEXT.get(state, "")
-        if state == "reg" and e.clock and forward:
+        n_cut += state == "limit"
+        if state in ("reg", "regthru") and e.clock and forward:
             tag = f"[reg @({e.clock})]"
+        if e.widened:
+            widened = True
+            tag = f"{tag} {WIDENED}".strip()
         text = f"{pad}{arrows.get(role, '<-')} {label}  {tag}".rstrip()
         out.row(f"{text}  ({where})", depth=level + 1, role=role,
                 signal=label, state=state or "expanded", file=ix.file(e.file_id), line=e.line,
@@ -673,41 +769,178 @@ def trace_cone(ix: Index, out: Output, spec: str, forward: bool, depth: int,
     if not out.n_rows:
         out.note("(empty cone)")
     legend = "<- data, <? control, <@ clock" if not forward else "-> data, ?> control, @> clock"
-    out.note(f"legend: {legend}; [reg] stops at a register (--through-regs to continue), "
-             f"[...] cut at --depth {depth}"
-             + (f"; {n_seen} repeated visits omitted" if n_seen else ""))
+    stops = "a register" if through_regs else "a register, where the cone stops"
+    out.note(f"legend: {legend}; [reg] {stops}"
+             + ("" if through_regs else " (--through-regs to continue)")
+             + f", [...] cut at --depth {depth}, [shown above] expanded earlier in this output")
+    if n_cut:
+        out.note(f"note: {n_cut} branches end in [node limit]: the cone was cut after "
+                 f"{max(out.limit * 4, 400)} signals and is NOT complete. Raise --limit "
+                 "(--limit 0 = no cut), or use `path A B` to test whether A reaches B")
+    if widened:
+        out.note(WIDENED_NOTE)
     if note:
         out.note(note)
 
 
-def trace_path(ix: Index, out: Output, src: str, dst: str, clocks: bool) -> None:
+def trace_path(ix: Index, out: Output, src: str, dst: str, clocks: bool,
+               avoid: list[str] | None = None, no_binds: bool = False,
+               data_only: bool = False) -> None:
     a, note_a = ix.one_signal(src)
     b, note_b = ix.one_signal(dst)
-    tr = Tracer(ix)
+    tr = Tracer(ix, skip_binds=no_binds)
+    la, lb = ix.label(a), ix.label(b)
+    skip = frozenset(ix.one_signal(spec)[0].signal for spec in avoid or ())
     try:
-        chain = tr.path(a, b, clocks=clocks)
+        chain = tr.path(a, b, clocks=clocks, avoid=skip, data_only=data_only)
         if chain is None:
-            chain = tr.path(b, a, clocks=clocks)
+            chain = tr.path(b, a, clocks=clocks, avoid=skip, data_only=data_only)
             if chain is None:
-                raise QueryError(f"no data-flow path between {a.path} and {b.path} "
-                                 "(in either direction)")
-            out.note(f"note: no path from {a.path} to {b.path}; showing the reverse direction")
+                what = "data-only path" if data_only else "data-flow path"
+                raise QueryError(f"no {what} between {la} and {lb} "
+                                 "(in either direction)"
+                                 + (": one may exist through a control dependency, try "
+                                    "without --data-only" if data_only else ""))
+            out.note(f"note: no path from {la} to {lb}; showing the reverse direction")
     except SearchLimit as ex:
         raise QueryError(f"gave up after visiting {ex.args[0]} signals without connecting "
-                         f"{a.path} and {b.path}; they are far apart or unrelated. Narrow it "
+                         f"{la} and {lb}; they are far apart or unrelated. Narrow it "
                          "down with fanin / fanout from either end") from ex
+    roles = tr.path_roles
     for n, (node, e) in enumerate(chain):
         if e is None:
-            out.row(node.label(), step=n, signal=node.label())
+            out.row(ix.label(node), step=n, signal=ix.label(node))
         else:
             reg = " [reg]" if e.seq else ""
-            out.row(f"  -> {node.label()}{reg}  ({ix.at(e.file_id, e.line)} {e.kind}"
+            wide = f" {WIDENED}" if e.widened else ""
+            kind = ("bind " if e.bound else "") + e.kind
+            out.row(f"  {ARROW_FWD.get(roles[n], '->')} {ix.label(node)}{reg}{wide}  "
+                    f"({ix.at(e.file_id, e.line)} {kind}"
                     + (f" {e.detail}" if e.detail else "") + ")",
-                    step=n, signal=node.label(), file=ix.file(e.file_id), line=e.line,
-                    kind=e.kind, registered=e.seq)
+                    step=n, signal=ix.label(node), file=ix.file(e.file_id), line=e.line,
+                    kind=e.kind, registered=e.seq, widened=e.widened,
+                    role={"r": "data", "c": "control", "k": "clock"}.get(roles[n]))
+    if any(e is not None and e.widened for _, e in chain):
+        out.note(f"warning: this path crosses a {WIDENED} step, where a bit range could not "
+                 "be followed through a port connection expression. It may join bits that "
+                 "are not connected: check that step in the source")
+    n_ctl = sum(1 for r in roles if r == "c")
+    if n_ctl:
+        out.note(f"note: {n_ctl} steps marked ?> are control dependencies (the signal is a "
+                 "condition or an index of the assignment, not its value); --data-only "
+                 "searches for a path without them")
+    out.note("note: this is the shortest path, there may be others; "
+             "exclude a signal with --avoid PATH to see the next one")
     for note in (note_a, note_b):
         if note:
             out.note(note)
+
+
+def asserts(ix: Index, out: Output, root: str | None) -> None:
+    """Assertions, assumptions and covers below an instance, with the signals they read."""
+    from .api import Design, Instance
+
+    d = Design.__new__(Design)
+    d.ix, d._tracers, d._sources = ix, {}, {}
+    start = None
+    if root:
+        found = ix.find_insts(root)
+        if not found:
+            raise QueryError(f"no instance or module matches '{root}'")
+        if len(found) > 1 and ix.inst_by_path(root) is None:
+            out.note(f"note: {len(found)} instances match; showing those below {found[0].path}")
+        start = Instance(d, found[0])
+    for a in d.assertions(start):
+        clock = f" @({a.clock})" if a.clock else ""
+        sigs = " ".join(dict.fromkeys(s.path for s in a.signals))
+        dis = " ".join(dict.fromkeys(s.path for s in a.disable))
+        out.row(f"{a.file}:{a.line}: {a.kind}{clock} in {a.instance.path}: "
+                f"{ix.src_text(a.text, 90)}"
+                + (f"\n    reads: {sigs}" if sigs else "")
+                + (f"\n    disable: {dis}" if dis else ""),
+                file=a.file, line=a.line, kind=a.kind, instance=a.instance.path,
+                clock=a.clock, text=a.text, reads=[s.path for s in a.signals],
+                disable=[s.path for s in a.disable])
+    if not out.n_rows:
+        out.note("(no assertions here)")
+
+
+def regs(ix: Index, out: Output, root: str | None, roots: bool,
+         no_binds: bool = False) -> None:
+    """Flops and latches below an instance, with their clock and asynchronous reset."""
+    from .api import Design, Instance
+
+    d = Design.__new__(Design)
+    d.ix, d._tracers, d._sources = ix, {}, {}
+    start = None
+    if root:
+        found = ix.find_insts(root)
+        if not found:
+            raise QueryError(f"no instance or module matches '{root}'")
+        if len(found) > 1 and ix.inst_by_path(root) is None:
+            out.note(f"note: {len(found)} instances match; showing those below {found[0].path}")
+        start = Instance(d, found[0])
+    cache: dict = {}
+
+    def name(sig) -> str:
+        if not roots:
+            return sig.path
+        if sig not in cache:
+            cache[sig] = sig.source().path
+        return cache[sig]
+
+    domains: dict[str, list[int]] = {}
+    rdomains: dict[str, list[int]] = {}
+    for r in d.registers(start, binds=not no_binds):
+        clocks = [name(s) for s in r.clocks]
+        resets = [name(s) for s in r.async_resets]
+        for group, names in ((domains, clocks), (rdomains, resets)):
+            for c in names:
+                n = group.setdefault(c, [0, 0])
+                n[0] += 1
+                n[1] += r.signal.width
+        text = f"{r.signal.path}  {r.kind} x{r.signal.width}"
+        if r.event:
+            text += f"  @({r.event})"
+        if clocks:
+            text += "  clock: " + " ".join(clocks)
+        if resets:
+            text += "  async reset: " + " ".join(resets)
+        out.row(f"{text}  ({r.file}:{r.line})", signal=r.signal.path, kind=r.kind,
+                width=r.signal.width, event=r.event, clocks=clocks, async_resets=resets,
+                file=r.file, line=r.line)
+    if not out.n_rows:
+        out.note("(no registers here)")
+    else:
+        for what, group in (("clock", domains), ("async reset", rdomains)):
+            if not group:
+                continue
+            title = f"{what} roots" if roots else f"{what}s"
+            out.note(f"{title}: " + ", ".join(
+                f"{c} ({n[0]} registers, {n[1]} bits)" for c, n in sorted(
+                    group.items(), key=lambda kv: -kv[1][0])[:12])
+                + (f", +{len(group) - 12} more" if len(group) > 12 else ""))
+
+
+def graph(ix: Index, out: Output, root: str | None, fmt: str, clocks: bool, no_binds: bool,
+          bits: bool) -> None:
+    """Signal-flow edges of an instance subtree, for graph tools."""
+    from .api import Design
+
+    d = Design.__new__(Design)
+    d.ix, d._tracers, d._sources = ix, {}, {}
+    if root and ix.inst_by_path(root) is None:
+        raise QueryError(f"no instance at '{root}' (graph needs a full instance path)")
+    kw = dict(clocks=clocks, binds=not no_binds, bits=bits)
+    if fmt == "json":
+        import json
+
+        out.raw = json.dumps(d.node_link(root, **kw))
+        return
+    for e in d.edges(root, **kw):
+        reg = " reg" if e["registered"] else ""
+        out.row(f"{e['src']}\t{e['dst']}\t{e['role']}\t{e['kind']}{reg}\t"
+                f"{e['file']}:{e['line']}", **e)
 
 
 # ---------------------------------------------------------------- preprocessor

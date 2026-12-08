@@ -23,6 +23,7 @@ SKIP = ast.VisitAction.Skip
 
 MAX_INSTANCES = 5_000_000
 MAX_TEXT = 160
+MAX_FIELDS = 4000  # members recorded per struct type
 
 PROC_KIND = {
     ast.ProceduralBlockKind.Initial: "initial",
@@ -41,6 +42,20 @@ DIRECTION = {
 SELECTS = (EK.ElementSelect, EK.RangeSelect, EK.MemberAccess)
 VALUES = (EK.NamedValue, EK.HierarchicalValue)
 SIGNAL_KINDS = (SK.Variable, SK.Net)
+INCDEC = (ast.UnaryOperator.Postincrement, ast.UnaryOperator.Preincrement,
+          ast.UnaryOperator.Postdecrement, ast.UnaryOperator.Predecrement)
+TRAN_GATES = {"tran", "rtran", "tranif0", "tranif1", "rtranif0", "rtranif1"}
+MUTATORS = {"push_back", "push_front", "pop_back", "pop_front", "insert", "delete", "sort",
+            "rsort", "reverse", "shuffle"}
+STRUCT_KINDS = tuple(getattr(SK, n) for n in (
+    "PackedStructType", "UnpackedStructType", "PackedUnionType", "UnpackedUnionType")
+    if hasattr(SK, n))
+AEK = ast.AssertionExprKind
+ASSERT_KIND = {
+    ast.AssertionKind.Assert: "assert", ast.AssertionKind.Assume: "assume",
+    ast.AssertionKind.CoverProperty: "cover", ast.AssertionKind.CoverSequence: "cover",
+    ast.AssertionKind.Restrict: "assume", ast.AssertionKind.Expect: "assert",
+}
 LOOPS = (STK.ForLoop, STK.RepeatLoop, STK.ForeachLoop, STK.WhileLoop, STK.DoWhileLoop,
          STK.ForeverLoop)
 
@@ -68,14 +83,27 @@ class Body:
         self.procs: list = []
         self.assigns: list = []
         self.gates: list = []
+        self.aliases: list = []
         self.net_inits: list = []
         self.scopes: list = []
         self.ports: list = []
+        self.loop_vars: set = set()
+        self.wrote: dict[int, list] = {}  # sym id -> bit ranges written (self-check only)
+        self.no_slang_driver: set[int] = set()  # sym ids slang's analysis does not cover
+        self.sub_rels: list[str] = []  # 'name.' of each function / task
+        self.subs: list = []
+        self.rels: set[str] = set()  # names of the signals, to keep them unique
 
 
 class Indexer:
-    def __init__(self, drv, comp, am, con):
+    def __init__(self, drv, comp, am, con, *, check: bool = False):
         self.drv, self.comp, self.am, self.con = drv, comp, am, con
+        # self-check: compare the drivers in the index with slang's own driver analysis
+        self.check = check
+        self.check_stats = {"signals": 0, "missed": 0, "extra": 0}
+        self.check_examples: list[str] = []
+        self.n_dead_branches = 0
+        self._conn_out = False
         self.sm = drv.sourceManager
         self.root = comp.getRoot()
         self.ectx = ast.EvalContext(ast.ASTContext(self.root, ast.LookupLocation.max))
@@ -99,11 +127,19 @@ class Indexer:
             EK.RangeSelect: self._leaf_select,
             EK.MemberAccess: self._leaf_select,
             EK.Call: self._leaf_call,
+            EK.ConditionalOp: self._leaf_cond,
+            EK.AssertionInstance: self._leaf_property,
         }
+        self._ctl: list | None = None
+        self._aclk: list | None = None  # clocks / disable conditions met inside an assertion
+        self._adis: list | None = None
+        self._sub_reads: dict = {}
+        self.type_ids: dict = {}
+        self.n_types = 0
         # row buffers
         self.rows: dict[str, list] = {
             k: [] for k in ("sym", "child", "child_ifconn", "proc", "flow", "access", "conn",
-                            "conn_sym", "ref", "ctx", "ctrl")
+                            "conn_sym", "ref", "ctx", "ctrl", "field", "type")
         }
 
     # ---------------------------------------------------------------- utilities
@@ -231,17 +267,71 @@ class Indexer:
         fid, line, _ = self.loc(s.location)
         if rel is None:
             rel = self.rel(B, s)
-        row = [sid, B.id, rel, s.name, kind, dirn, type_, width, value, fid, line, overridden]
+        if kind in ("net", "var"):
+            # two variables of unnamed blocks can have the same path: keep names unique
+            if rel in B.rels:
+                rel = f"{rel}@{line}"
+                n = 2
+                while rel in B.rels:
+                    rel = f"{rel.rsplit('@', 1)[0]}@{line}.{n}"
+                    n += 1
+            B.rels.add(rel)
+        type_id = self.struct_type(s) if kind in ("net", "var") else None
+        row = [sid, B.id, rel, s.name, kind, dirn, type_, width, value, fid, line, overridden,
+               type_id]
         self.rows["sym"].append(row)
         B.syms[s] = sid
         B.symrow[sid] = row
         self.symid[s] = sid
         return sid
 
+    def struct_type(self, s) -> int | None:
+        """Id of the shape of a signal's type (see the type table), None for a plain bit."""
+        try:
+            return self.type_id(s.type)
+        except Exception as ex:
+            self.warn(f"type of {s.name}: {ex!r}")
+            return None
+
+    def type_id(self, t) -> int | None:
+        ct = t.canonicalType
+        if ct in self.type_ids:
+            return self.type_ids[ct]
+        self.type_ids[ct] = None  # a type cannot contain itself, but be safe
+        k = ct.kind
+        width = ct.selectableWidth
+        row = None
+        if k in (SK.PackedArrayType, SK.FixedSizeUnpackedArrayType):
+            rng = ct.range
+            row = ("p" if k == SK.PackedArrayType else "u", rng.left, rng.right,
+                   self.type_id(ct.elementType), width)
+        elif k in STRUCT_KINDS:
+            fields = []
+            for f in ct:
+                if f.kind != SK.Field or len(fields) >= MAX_FIELDS:
+                    continue
+                w = f.type.selectableWidth
+                if w:
+                    fields.append((f.name, f.bitOffset, f.bitOffset + w - 1,
+                                   self.type_id(f.type)))
+            if fields:
+                row = ("s", None, None, None, width)
+        elif ct.isIntegral and width and width > 1:
+            row = ("p", width - 1, 0, None, width)  # int, byte, an enum, ...
+        if row is None:
+            return None
+        self.n_types += 1
+        tid = self.n_types
+        self.rows["type"].append((tid, *row))
+        if row[0] == "s":
+            self.rows["field"].extend((tid, *f) for f in fields)
+        self.type_ids[ct] = tid
+        return tid
+
     def type_info(self, s) -> tuple[str | None, int | None]:
         try:
             t = s.type
-            width = t.bitstreamWidth or t.bitWidth or None
+            width = t.selectableWidth or t.bitstreamWidth or t.bitWidth or None
             text = str(t)
             # a named struct / enum prints its whole body before the name: keep the name
             name = text.rsplit("}", 1)[-1]
@@ -334,7 +424,12 @@ class Indexer:
         return None
 
     def on_subroutine(self, B: Body, s):
-        if s not in self.symid:
+        try:
+            B.sub_rels.append(self.rel(B, s) + ".")
+            B.subs.append(s)
+        except Exception:
+            pass
+        if s not in self.symid and self.loc(s.location)[0] is not None:  # not a built-in
             try:
                 kind = "task" if s.subroutineKind == ast.SubroutineKind.Task else "function"
             except Exception:
@@ -368,12 +463,131 @@ class Indexer:
             pass
 
     def _leaf_call(self, e):
-        """A user function call: recorded as a reference only (it is not a signal)."""
+        """A user function call: a reference to the function, plus the signals outside the
+        function that its body reads (the arguments are visited as usual)."""
         try:
-            if not e.isSystemCall:
-                self._out.append((e.subroutine, None, None, e.sourceRange.start))
+            if e.isSystemCall:
+                return
+            sub = e.subroutine
+            self._out.append((sub, None, None, e.sourceRange.start))
+            self._out.extend(self.sub_reads(sub))
         except Exception:
             pass
+
+    def sub_reads(self, sub) -> list:
+        """Leaves of a function / task body, nested calls included. Arguments and locals
+        are dropped later because they are not signals of any body."""
+        got = self._sub_reads.get(sub)
+        if got is None:
+            self._sub_reads[sub] = got = []  # also stops recursion
+            saved, self._out = self._out, got
+            saved_ctl, self._ctl = self._ctl, None
+            try:
+                sub.body.visit(lookup_table=self._leaf_table)
+            except Exception:
+                pass
+            finally:
+                self._out, self._ctl = saved, saved_ctl
+        return got
+
+    def on_task_call(self, B: Body, pid: int, e, ctx, clocks, written: set) -> bool:
+        """A task / function call statement with output arguments: every output depends on
+        every input and on what the body reads. False when there is nothing to record."""
+        if e.isSystemCall:
+            return False
+        targets: list = []
+        reads: list = []
+        idx: list = []
+        formals = list(e.subroutine.arguments)
+        for n, arg in enumerate(e.arguments):
+            d = formals[n].direction if n < len(formals) else None
+            if arg.kind == EK.Assignment:  # output argument, as slang binds it
+                arg = arg.left
+            if d in (ast.ArgumentDirection.Out, ast.ArgumentDirection.InOut,
+                     ast.ArgumentDirection.Ref):
+                self.lvalue(arg, targets, idx)
+                if d == ast.ArgumentDirection.Out:
+                    continue
+            reads.extend(self.leaves(arg))
+        if not targets:
+            return False
+        reads.append((e.subroutine, None, None, e.sourceRange.start))
+        reads.extend(self.sub_reads(e.subroutine))
+        self.note_refs(B, targets, "w")
+        self.note_refs(B, reads, "r")
+        self.note_refs(B, idx, "c")
+        for t in targets:
+            written.add(t[0])
+        self.add_flow(B, pid, e.sourceRange.start, targets, reads, idx, clocks, ctx)
+        return True
+
+    def _leaf_cond(self, e):
+        """a ? b : c reads a as control when the caller asked for the split."""
+        if self._ctl is None:
+            return None
+        out = self._out
+        try:
+            self._out = self._ctl
+            for c in e.conditions:
+                c.expr.visit(lookup_table=self._leaf_table)
+            self._out = out
+            e.left.visit(lookup_table=self._leaf_table)
+            e.right.visit(lookup_table=self._leaf_table)
+        finally:
+            self._out = out
+        return SKIP
+
+    def _leaf_property(self, e):
+        """A property or sequence instance: the signals are in its body."""
+        try:
+            self.assertion_walk(e.body, 0)
+        except Exception:
+            pass
+        return SKIP
+
+    def assertion_walk(self, a, depth: int) -> None:
+        """Visit the expressions of an assertion expression tree (pyslang cannot visit it)."""
+        if a is None or depth > 64:
+            return
+        kind = getattr(a, "kind", None)
+        if kind == AEK.Clocking and self._aclk is not None:
+            # the clock of a named property or sequence is a clock, not something it reads
+            self._aclk.extend(self.leaves_timing(a.clocking))
+            self.assertion_walk(a.expr, depth + 1)
+            return
+        if kind == AEK.DisableIff and self._adis is not None:
+            self._adis.extend(self.leaves(a.condition))
+            self.assertion_walk(a.expr, depth + 1)
+            return
+        for name in ("expr", "left", "right", "condition", "ifExpr", "elseExpr", "seq",
+                     "sequence", "defaultCase", "body"):
+            v = getattr(a, name, None)
+            if v is None:
+                continue
+            if isinstance(v, ast.Expression):
+                v.visit(lookup_table=self._leaf_table)
+            elif isinstance(v, ast.AssertionExpr):
+                self.assertion_walk(v, depth + 1)
+        for name in ("elements", "items", "matchItems", "expressions"):
+            for item in getattr(a, name, None) or ():
+                if isinstance(item, ast.Expression):
+                    item.visit(lookup_table=self._leaf_table)
+                else:
+                    self.assertion_walk(item, depth + 1)
+        if getattr(a, "kind", None) == AEK.Clocking:
+            a.clocking.visit(lookup_table=self._leaf_table)
+
+    def assertion_leaves(self, a) -> list:
+        out: list = []
+        saved, self._out = self._out, out
+        saved_ctl, self._ctl = self._ctl, None
+        try:
+            self.assertion_walk(a, 0)
+        except Exception as ex:
+            self.warn(f"assertion walk failed: {ex!r}")
+        finally:
+            self._out, self._ctl = saved, saved_ctl
+        return out
 
     def _leaf_select(self, e):
         try:
@@ -387,19 +601,51 @@ class Indexer:
         self._out.append((root, lo, hi, e.sourceRange.start))
         return SKIP
 
-    def leaves(self, expr) -> list:
-        """Symbols read by an expression: (symbol, lo, hi, location). lo is None = whole."""
+    def leaves(self, expr, ctl: list | None = None) -> list:
+        """Symbols read by an expression: (symbol, lo, hi, location). lo is None = whole.
+
+        With ctl, the conditions of ?: operators go there instead of into the result.
+        """
         out: list = []
         if expr is None:
             return out
         saved, self._out = self._out, out
+        saved_ctl, self._ctl = self._ctl, ctl
         try:
             expr.visit(lookup_table=self._leaf_table)
         except Exception as ex:
             self.warn(f"expression walk failed: {ex!r}")
         finally:
-            self._out = saved
+            self._out, self._ctl = saved, saved_ctl
         return out
+
+    def conn_pieces(self, e, off: int = 0) -> list | None:
+        """A port connection as (symbol, lo, hi, location, port bit of lo), or None when the
+        expression is more than a select or a concatenation of selects."""
+        k = e.kind
+        if k == EK.Conversion:
+            if e.operand.type.bitstreamWidth != e.type.bitstreamWidth:
+                return None
+            return self.conn_pieces(e.operand, off)
+        if k in VALUES:
+            return [(e.symbol, None, None, e.sourceRange.start, off)]
+        if k in SELECTS:
+            vp = ast.ValuePath(e, self.ectx)
+            if vp.rootSymbol is None or not vp.isFullyStatic:
+                return None
+            lo, hi = vp.lspBounds
+            return [(vp.rootSymbol, lo, hi, e.sourceRange.start, off)]
+        if k == EK.Concatenation:
+            out: list = []
+            for o in reversed(list(e.operands)):
+                width = o.type.bitstreamWidth
+                part = self.conn_pieces(o, off) if width else None
+                if part is None:
+                    return None
+                out += part
+                off += width
+            return out
+        return None
 
     def lvalue(self, e, targets: list, reads: list) -> None:
         """Split an assignment target into written symbols and index-expression reads."""
@@ -456,9 +702,10 @@ class Indexer:
                 sid = B.syms.get(s)
                 if sid is not None:
                     return (sid, None, None, None)
-            if k not in SIGNAL_KINDS:
+            if k not in SIGNAL_KINDS or s in B.loop_vars:
                 return None
-            if k == SK.Variable and s.lifetime == ast.VariableLifetime.Automatic:
+            if (k == SK.Variable and s.lifetime == ast.VariableLifetime.Automatic
+                    and not self.block_local(B, s)):
                 return None
             p = s.hierarchicalPath
         except Exception:
@@ -480,8 +727,37 @@ class Indexer:
             return None
         return (None, "abs", p, None)
 
+    def block_local(self, B: Body, s) -> bool:
+        """An automatic variable of a procedural block (not of a function or task)."""
+        try:
+            p = s.hierarchicalPath
+        except Exception:
+            return False
+        if not p.startswith(B.prefix):
+            return False
+        rel = p[len(B.prefix):]
+        return not any(rel.startswith(sub) for sub in B.sub_rels)
+
+    def bind_target(self, sym) -> str | None:
+        """The target of the bind directive that created an instance, as written."""
+        try:
+            node = sym.syntax
+            for _ in range(3):
+                node = node.parent
+                if node is None:
+                    return None
+                if node.kind == pyslang.syntax.SyntaxKind.BindDirective:
+                    text = str(node.target).strip()
+                    if node.targetInstances is not None:
+                        text += " " + " ".join(str(node.targetInstances).split())
+                    return squash(" ".join(text.split()), 200)
+        except Exception:
+            pass
+        return None
+
     def note_refs(self, B: Body, items, role: str) -> None:
-        for s, _lo, _hi, location in items:
+        for item in items:
+            s, location = item[0], item[3]
             fid, line, col = self.loc(location)
             if fid is None:
                 continue
@@ -497,15 +773,22 @@ class Indexer:
         """Write access / conn_sym rows for classified leaves. Returns the symbols written."""
         seen = set()
         rows = self.rows[table]
-        for s, lo, hi, _loc in items:
+        for item in items:
+            s, lo, hi = item[:3]
             t = self.target(B, s)
             if t is None:
                 continue
-            key = (t, lo, hi)
+            off = item[4] if len(item) > 4 else None
+            key = (t, lo, hi, off)
             if key in seen:
                 continue
             seen.add(key)
-            if role is None:
+            if self.check and t[0] is not None and (
+                    role == "w" or (table == "conn_sym" and self._conn_out)):
+                B.wrote.setdefault(t[0], []).append((lo, hi))
+            if table == "conn_sym":
+                rows.append((owner, *t, lo, hi, off))
+            elif role is None:
                 rows.append((owner, *t, lo, hi))
             else:
                 rows.append((owner, role, *t, lo, hi))
@@ -514,12 +797,12 @@ class Indexer:
     # ------------------------------------------------------------------- flows
 
     def add_flow(self, B: Body, proc_id: int, location, targets, reads, ctrl, clocks=(),
-                 ctx: int | None = None) -> None:
-        if not targets:
+                 ctx: int | None = None, kind: str | None = None) -> None:
+        if not targets and kind is None:
             return
         fid = self.new_id("flow")
         f, line, _ = self.loc(location)
-        self.rows["flow"].append((fid, proc_id, B.id, f, line, ctx))
+        self.rows["flow"].append((fid, proc_id, B.id, f, line, ctx, kind))
         self.emit("access", fid, "w", B, targets)
         self.emit("access", fid, "r", B, reads)
         if ctrl:
@@ -531,7 +814,7 @@ class Indexer:
         targets: list = []
         idx: list = []
         self.lvalue(e.left, targets, idx)
-        reads = self.leaves(e.right)
+        reads = self.leaves(e.right, idx)
         try:
             if e.isCompound:
                 reads = reads + targets
@@ -543,6 +826,39 @@ class Indexer:
         for t in targets:
             written.add(t[0])
         self.add_flow(B, proc_id, e.sourceRange.start, targets, reads, idx, clocks, ctx)
+
+    def assert_parts(self, st):
+        """(kind, clock timing control or None, clock leaves, disable leaves, read leaves)."""
+        kind = ASSERT_KIND.get(st.assertionKind, "assert")
+        if st.kind == STK.ImmediateAssertion:
+            return kind, None, [], [], self.leaves(st.cond)
+        e = st.propertySpec
+        timing, clk, dis = None, [], []
+        for _ in range(8):
+            if e.kind == AEK.Clocking:
+                timing = timing or e.clocking
+                clk += self.leaves_timing(e.clocking)
+                e = e.expr
+            elif e.kind == AEK.DisableIff:
+                dis += self.leaves(e.condition)
+                e = e.expr
+            else:
+                break
+        self._aclk, self._adis = [], []
+        try:
+            reads = self.assertion_leaves(e)
+            clk += self._aclk
+            dis += self._adis
+        finally:
+            self._aclk = self._adis = None
+        return kind, timing, clk, dis, reads
+
+    def on_assert(self, B: Body, pid: int, st, ctx) -> None:
+        kind, _timing, clk, dis, reads = self.assert_parts(st)
+        self.note_refs(B, reads, "r")
+        self.note_refs(B, dis, "c")
+        self.note_refs(B, clk, "k")
+        self.add_flow(B, pid, st.sourceRange.start, [], reads, dis, clk, ctx, kind)
 
     def cond(self, B: Body, pid: int, ctx: int | None, *exprs) -> int | None:
         """Open a condition context below ctx for the signals these expressions read."""
@@ -560,6 +876,46 @@ class Indexer:
         self.rows["ctx"].append((cid, ctx, pid, B.id))
         return cid
 
+    def const_cond(self, exprs) -> bool | None:
+        """Value of an if condition that slang folded to a constant, else None."""
+        try:
+            verdict = True
+            for e in exprs:
+                v = self.const_value(e)
+                if v is None:
+                    return None
+                verdict = verdict and v
+            return verdict
+        except Exception:
+            return None
+
+    def const_value(self, e, top: bool = True) -> bool | None:
+        """Truth of an expression when it is known at elaboration: a folded constant, or
+        `x && 0` / `x || 1` / `!const`, which is as far as slang's own analysis goes."""
+        c = e.constant
+        if c is None and not top:
+            # slang folds only the whole condition: evaluate the operand ourselves
+            try:
+                c = e.eval(ast.EvalContext(ast.ASTContext(self.comp.getRoot(),
+                                                          ast.LookupLocation.max)))
+            except Exception:
+                c = None
+        if c is not None and bool(c):
+            return True if c.isTrue() else False if c.isFalse() else None
+        if e.kind == EK.BinaryOp:
+            op = e.op
+            if op in (ast.BinaryOperator.LogicalAnd, ast.BinaryOperator.LogicalOr):
+                a, b = self.const_value(e.left, False), self.const_value(e.right, False)
+                dominant = op == ast.BinaryOperator.LogicalOr
+                if a is dominant or b is dominant:
+                    return dominant
+                if a is not None and b is not None:
+                    return not dominant
+        elif e.kind == EK.UnaryOp and e.op == ast.UnaryOperator.LogicalNot:
+            v = self.const_value(e.operand, False)
+            return None if v is None else not v
+        return None
+
     def walk(self, B: Body, pid: int, st, ctx, clocks, written: set) -> None:
         k = st.kind
         if k == STK.List:
@@ -571,12 +927,25 @@ class Indexer:
             e = st.expr
             if e.kind == EK.Assignment:
                 self.on_assign(B, pid, e, ctx, clocks, written)
+            elif e.kind == EK.Call and self.on_task_call(B, pid, e, ctx, clocks, written):
+                pass
             else:
                 self.walk_other(B, pid, e, ctx, clocks, written)
         elif k == STK.Timed:
             self.walk(B, pid, st.stmt, ctx, clocks, written)
         elif k == STK.Conditional:
-            c = self.cond(B, pid, ctx, *[x.expr for x in st.conditions])
+            exprs = [x.expr for x in st.conditions]
+            taken = self.const_cond(exprs)
+            if taken is not None:
+                # decided at elaboration (a parameter): only one branch exists in this body
+                self.n_dead_branches += 1
+                for e in exprs:
+                    self.note_refs(B, self.leaves(e), "c")
+                live = st.ifTrue if taken else st.ifFalse
+                if live is not None:
+                    self.walk(B, pid, live, ctx, clocks, written)
+                return
+            c = self.cond(B, pid, ctx, *exprs)
             self.walk(B, pid, st.ifTrue, c, clocks, written)
             if st.ifFalse is not None:
                 self.walk(B, pid, st.ifFalse, c, clocks, written)
@@ -598,8 +967,22 @@ class Indexer:
             elif k == STK.RepeatLoop:
                 c = self.cond(B, pid, ctx, st.count)
             self.walk(B, pid, st.body, c, clocks, written)
-        elif k in (STK.Empty, STK.VariableDeclaration, STK.Return, STK.Break, STK.Continue,
-                   STK.ImmediateAssertion, STK.ConcurrentAssertion):
+        elif k in (STK.ImmediateAssertion, STK.ConcurrentAssertion):
+            self.on_assert(B, pid, st, ctx)
+        elif k == STK.VariableDeclaration:
+            v = st.symbol
+            if v.initializer is not None and v not in B.loop_vars:
+                sel: list = []
+                reads = self.leaves(v.initializer, sel)
+                self.note_refs(B, reads, "r")
+                self.note_refs(B, sel, "c")
+                written.add(v)
+                self.add_flow(B, pid, v.location, [(v, None, None, v.location)], reads, sel,
+                              clocks, ctx)
+                sid = B.syms.get(v)
+                if sid is not None:
+                    B.no_slang_driver.add(sid)
+        elif k in (STK.Empty, STK.Return, STK.Break, STK.Continue):
             return
         else:
             self.walk_other(B, pid, st, ctx, clocks, written)
@@ -607,9 +990,48 @@ class Indexer:
     def walk_other(self, B: Body, pid: int, node, ctx, clocks, written: set) -> None:
         """Anything without a dedicated case: pick up the assignments inside it."""
         found: list = []
-        node.visit(lookup_table={EK.Assignment: found.append})
+        node.visit(lookup_table={EK.Assignment: found.append, EK.UnaryOp: found.append,
+                                 EK.Call: found.append})
         for e in found:
-            self.on_assign(B, pid, e, ctx, clocks, written)
+            if e.kind == EK.Assignment:
+                self.on_assign(B, pid, e, ctx, clocks, written)
+            elif e.kind == EK.Call:
+                self.on_method(B, pid, e, ctx, clocks, written)
+            elif e.op in INCDEC:
+                # x++ writes x from x
+                targets: list = []
+                idx: list = []
+                self.lvalue(e.operand, targets, idx)
+                self.note_refs(B, targets, "w")
+                self.note_refs(B, idx, "c")
+                for t in targets:
+                    written.add(t[0])
+                self.add_flow(B, pid, e.sourceRange.start, targets, targets, idx, clocks, ctx)
+
+    def on_method(self, B: Body, pid: int, e, ctx, clocks, written: set) -> None:
+        """q.push_back(x) and the like: a built-in method that changes the object it is
+        called on writes that object from its arguments."""
+        if not e.isSystemCall or e.subroutineName not in MUTATORS:
+            return
+        args = list(e.arguments)
+        if not args:
+            return
+        targets: list = []
+        idx: list = []
+        self.lvalue(args[0], targets, idx)
+        reads: list = []
+        for a in args[1:]:
+            reads.extend(self.leaves(a))
+        self.note_refs(B, targets, "w")
+        self.note_refs(B, reads, "r")
+        self.note_refs(B, idx, "c")
+        for t in targets:
+            written.add(t[0])
+        self.add_flow(B, pid, e.sourceRange.start, targets, reads, idx, clocks, ctx)
+        for t in targets:
+            sid = B.syms.get(t[0])
+            if sid is not None:
+                B.no_slang_driver.add(sid)
 
     def add_proc(self, B: Body, kind: str, seq: int, clock, sym) -> int:
         pid = self.new_id("proc")
@@ -655,13 +1077,56 @@ class Indexer:
                   or (clock is not None and ("posedge" in clock or "negedge" in clock)))
         if not seq:
             clocks = ()
+        try:
+            # a module level assertion is an always block around one assertion statement
+            st = body
+            while st.kind == STK.Block:
+                st = st.body
+            if kind == "always" and st.kind in (STK.ImmediateAssertion, STK.ConcurrentAssertion):
+                kind, timing, *_ = self.assert_parts(st)
+                seq, clocks = 0, ()
+                clock = self.clock_text(timing) if timing is not None else None
+        except Exception:
+            pass
         pid = self.add_proc(B, kind, seq, clock, p)
         written: set = set()
+        try:
+            body.visit(lookup_table={STK.ForLoop: lambda st: B.loop_vars.update(st.loopVars),
+                                     STK.ForeachLoop: lambda st: B.loop_vars.update(
+                                         d.loopVar for d in st.loopDims if d.loopVar)})
+        except Exception:
+            pass
         try:
             self.walk(B, pid, body, None, clocks, written)
         except Exception as ex:
             self.warn(f"statement walk failed in {p.hierarchicalPath}: {ex!r}")
         self.fallback_flow(B, pid, p, aprocs.get(p), written)
+
+    def index_subroutine(self, B: Body, sub, aprocs: dict) -> None:
+        """Signals of the body that a task or function writes directly. Its arguments and
+        locals are not signals, so only these side effects become flows."""
+        kind = "task" if sub.subroutineKind == ast.SubroutineKind.Task else "function"
+        mark = {k: len(self.rows[k]) for k in ("proc", "flow", "access", "ctx", "ctrl")}
+        ids = dict(self.next_id)
+        pid = self.add_proc(B, kind, 0, None, sub)
+        written: set = set()
+        self.walk(B, pid, sub.body, None, (), written)
+        self.fallback_flow(B, pid, sub, aprocs.get(sub), written)
+        flows = {r[0] for r in self.rows["flow"][mark["flow"]:]}
+        live = {r[0] for r in self.rows["access"][mark["access"]:] if r[1] == "w"}
+        if not live:
+            # nothing but locals: forget the process again
+            for k, n in mark.items():
+                del self.rows[k][n:]
+            for k in ("proc", "flow", "ctx"):
+                self.next_id[k] = ids[k]
+            return
+        dead = flows - live
+        if dead:
+            self.rows["flow"][mark["flow"]:] = [
+                r for r in self.rows["flow"][mark["flow"]:] if r[0] not in dead]
+            self.rows["access"][mark["access"]:] = [
+                r for r in self.rows["access"][mark["access"]:] if r[0] not in dead]
 
     def clock_text(self, tc) -> str | None:
         """Event control without the @ and the outer parentheses: 'posedge clk_i'."""
@@ -697,15 +1162,31 @@ class Indexer:
 
     def index_net_init(self, B: Body, net) -> None:
         pid = self.add_proc(B, "assign", 0, None, net)
-        reads = self.leaves(net.initializer)
+        sel: list = []
+        reads = self.leaves(net.initializer, sel)
         self.note_refs(B, reads, "r")
-        self.add_flow(B, pid, net.location, [(net, None, None, net.location)], reads, ())
+        self.note_refs(B, sel, "c")
+        self.add_flow(B, pid, net.location, [(net, None, None, net.location)], reads, sel)
+        sid = B.syms.get(net)
+        if sid is not None:
+            B.no_slang_driver.add(sid)
 
     def index_gate(self, B: Body, g) -> None:
         pid = self.add_proc(B, "gate", 0, None, g)
         targets: list = []
         reads: list = []
         idx: list = []
+        try:
+            two_way = g.primitiveType.name in TRAN_GATES
+        except Exception:
+            two_way = False
+        if two_way:
+            conns = [e.left if e is not None and e.kind == EK.Assignment else e
+                     for e in g.portConnections]
+            ctl = [r for e in conns[2:] if e is not None for r in self.leaves(e)]
+            self.note_refs(B, ctl, "c")
+            self.join_nets(B, pid, conns[:2], g.location, ctl)
+            return
         for n, e in enumerate(g.portConnections):
             if e is None:
                 continue
@@ -718,6 +1199,32 @@ class Indexer:
         self.note_refs(B, targets, "w")
         self.note_refs(B, reads + idx, "r")
         self.add_flow(B, pid, g.location, targets, reads, idx)
+
+    def join_nets(self, B: Body, pid: int, exprs, loc, ctl=()) -> None:
+        """Nets tied together (a tran gate, an alias): each is driven by the others."""
+        ends = []
+        for e in exprs:
+            if e is None:
+                continue
+            targets: list = []
+            idx: list = []
+            self.lvalue(e, targets, idx)
+            ends.append((targets, self.leaves(e)))
+        for n, (targets, _) in enumerate(ends):
+            reads = [r for m, (_, rd) in enumerate(ends) if m != n for r in rd]
+            if not targets or not reads:
+                continue
+            self.note_refs(B, targets, "w")
+            self.note_refs(B, reads, "r")
+            self.add_flow(B, pid, loc, targets, reads, list(ctl))
+            for t in targets:
+                sid = B.syms.get(t[0])
+                if sid is not None:
+                    B.no_slang_driver.add(sid)
+
+    def index_alias(self, B: Body, a) -> None:
+        pid = self.add_proc(B, "alias", 0, None, a)
+        self.join_nets(B, pid, list(a.netReferences), a.location)
 
     # --------------------------------------------------------------- instances
 
@@ -734,7 +1241,7 @@ class Indexer:
         cid = self.new_id("child")
         fid, line, _ = self.loc(i.location)
         self.rows["child"].append((cid, B.id, crel, crel.rsplit(".", 1)[-1], i.definition.name,
-                                   cbid, fid, line))
+                                   cbid, fid, line, self.bind_target(i)))
         B.child_rels.append(crel)
         for pc in i.portConnections:
             try:
@@ -778,21 +1285,31 @@ class Indexer:
             fid, line = inst_loc
         self.rows["conn"].append((conn_id, cid, B.id, port.name, dirn, text, fid, line))
         items: list = []
-        if dirn == "in":
+        try:
+            pieces = self.conn_pieces(e)
+        except Exception:
+            pieces = None
+        if pieces is not None:
+            items = pieces
+        elif dirn == "in":
             items = self.leaves(e)
         else:
             idx: list = []
             self.lvalue(e, items, idx)
             self.note_refs(B, idx, "c")
         self.note_refs(B, items, "p")
-        self.emit("conn_sym", conn_id, None, B, items)
+        self._conn_out = dirn in ("out", "inout")
+        try:
+            self.emit("conn_sym", conn_id, None, B, items)
+        finally:
+            self._conn_out = False
 
     def on_blackbox(self, B: Body, u):
         crel = self.rel(B, u)
         cid = self.new_id("child")
         fid, line, _ = self.loc(u.location)
         self.rows["child"].append((cid, B.id, crel, crel.rsplit(".", 1)[-1], u.definitionName,
-                                   None, fid, line))
+                                   None, fid, line, self.bind_target(u)))
         B.child_rels.append(crel)
         try:
             names = list(u.portNames)
@@ -858,6 +1375,7 @@ class Indexer:
             SK.ProceduralBlock: defer(B.procs),
             SK.ContinuousAssign: defer(B.assigns),
             SK.PrimitiveInstance: defer(B.gates),
+            SK.NetAlias: defer(B.aliases),
             SK.Instance: (lambda s: SKIP) if top_level else (lambda s: self.on_child(B, s)),
             SK.UninstantiatedDef: (lambda s: SKIP) if top_level
             else (lambda s: self.on_blackbox(B, s)),
@@ -917,6 +1435,64 @@ class Indexer:
                 self.index_gate(B, g)
             except Exception as ex:
                 self.warn(f"gate {g.hierarchicalPath}: {ex!r}")
+        for a in B.aliases:
+            try:
+                self.index_alias(B, a)
+            except Exception as ex:
+                self.warn(f"alias in {B.prefix}: {ex!r}")
+        for sub in B.subs:
+            try:
+                self.index_subroutine(B, sub, aprocs)
+            except Exception as ex:
+                self.warn(f"subroutine {sub.hierarchicalPath}: {ex!r}")
+        if self.check:
+            self.self_check(B)
+
+    def self_check(self, B: Body) -> None:
+        """Compare what the index says is written in this body with slang's driver list."""
+        def hit(rng, ranges) -> bool:
+            return any(r[0] is None or rng[0] is None or (r[0] <= rng[1] and rng[0] <= r[1])
+                       for r in ranges)
+
+        def note(kind: str, sym, rng) -> None:
+            self.check_stats[kind] += 1
+            if sum(1 for x in self.check_examples if x.startswith(kind)) < 20:
+                fid, line, _ = self.loc(sym.location)
+                path = next((p for p, f in self.files.items() if f == fid), "?")
+                where = f"{os.path.relpath(path)}:{line}" if fid else "?"
+                self.check_examples.append(
+                    f"{kind}: {sym.hierarchicalPath}[{rng[1]}:{rng[0]}] declared {where}")
+
+        for sym, sid in list(B.syms.items()):
+            if B.symrow[sid][4] not in ("net", "var"):
+                continue
+            try:
+                if sym.kind == SK.Variable and sym.lifetime == ast.VariableLifetime.Automatic:
+                    continue  # slang does not track drivers of automatic variables
+            except Exception:
+                pass
+            try:
+                # a driver whose container is the body itself is the port seen from inside
+                drivers = [d for d in self.am.getDrivers(sym)
+                           if not d.isInputPort and d.containingSymbol.kind != SK.InstanceBody]
+            except Exception:
+                continue
+            self.check_stats["signals"] += 1
+            mine = B.wrote.get(sid, [])
+            theirs = []
+            for d in drivers:
+                try:
+                    inside = (d.containingSymbol.hierarchicalPath + ".").startswith(B.prefix)
+                except Exception:
+                    inside = True
+                theirs.append(tuple(d.bounds))
+                if inside and not hit(tuple(d.bounds), mine):
+                    note("missed", sym, tuple(d.bounds))
+            if sid in B.no_slang_driver:
+                continue
+            for rng in mine:
+                if not hit(rng, theirs):
+                    note("extra", sym, rng if rng[0] is not None else (0, 0))
 
     def index_scope(self, scope, name: str, kind: str, prefix: str) -> None:
         """Packages and compilation units: declarations only."""
@@ -950,8 +1526,8 @@ class Indexer:
 
     def flush(self) -> None:
         marks = {
-            "sym": 12, "child": 8, "child_ifconn": 5, "proc": 8, "flow": 6, "access": 8,
-            "conn": 8, "conn_sym": 7, "ref": 5, "ctx": 4, "ctrl": 7,
+            "sym": 13, "child": 9, "child_ifconn": 5, "proc": 8, "flow": 7, "access": 8,
+            "conn": 8, "conn_sym": 8, "ref": 5, "ctx": 4, "ctrl": 7, "field": 5, "type": 6,
         }
         for table, n in marks.items():
             rows = self.rows[table]
@@ -1086,16 +1662,24 @@ class Indexer:
         self.con.executemany("INSERT INTO body(id, def_name, kind, canon_path) VALUES (?,?,?,?)",
                              list(self.body_rows.values()))
         n_inst = self.expand(tops)
+        if self.check:
+            c = self.check_stats
+            self.check_examples.sort(key=lambda x: not x.startswith("missed"))
+            self.selfcheck = (f"{c['signals']} signals compared with slang's driver analysis: "
+                              f"{c['missed']} drivers missing from the index, "
+                              f"{c['extra']} in the index only")
         return {
             "tops": " ".join(t.name for t, _ in tops),
             "instances": n_inst,
             "bodies": sum(1 for r in self.body_rows.values() if r[2] not in ("package", "unit")),
             "walk_fallbacks": self.n_walk_fallback,
+            "dead_branches": self.n_dead_branches,
         }
 
 
 class CaptureStderr:
-    """Collect what slang's C++ side prints to stderr, and still show it."""
+    """Collect what slang's C++ side prints to stderr instead of letting it through: the
+    index keeps the diagnostics, and a large design prints thousands of lines."""
 
     def __enter__(self):
         import tempfile
@@ -1113,9 +1697,6 @@ class CaptureStderr:
         self.tmp.seek(0)
         self.text = self.tmp.read().decode("utf-8", "replace")
         self.tmp.close()
-        if self.text:
-            sys.stderr.write(self.text)
-            sys.stderr.flush()
         return False
 
 
@@ -1162,22 +1743,30 @@ def make_driver(args: list[str]):
     return drv, problems
 
 
-def build(args: list[str], db_path: str, *, quiet: bool = False) -> dict:
-    """Elaborate the design described by slang arguments and write the index."""
+def build(args: list[str], db_path: str, *, quiet: bool = False, check: bool = False) -> dict:
+    """Elaborate the design described by slang arguments and write the index.
+
+    With check, every signal's drivers are compared with slang's own driver analysis and
+    the outcome is stored under the meta keys selfcheck and selfcheck_examples.
+    """
     t0 = time.time()
     drv, problems = make_driver(args)
     comp = drv.createCompilation()
     comp.getRoot()
     diags = list(comp.getAllDiagnostics())
     try:
-        am = drv.runAnalysis(comp)
+        with CaptureStderr():
+            am = drv.runAnalysis(comp)
         diags += list(am.getDiagnostics())
     except Exception as ex:  # pragma: no cover - depends on slang internals
         raise BuildError(f"slang analysis failed: {ex!r}") from ex
     t1 = time.time()
     con = db.create(db_path)
-    ix = Indexer(drv, comp, am, con)
+    ix = Indexer(drv, comp, am, con, check=check)
     stats = ix.run()
+    if check:
+        stats["selfcheck"] = ix.selfcheck
+        stats["selfcheck_examples"] = "\n".join(ix.check_examples)
     n_err, n_warn = ix.index_diags(diags)
     from . import preproc
 

@@ -77,7 +77,7 @@ def test_primary_ports(soc):
 
 
 def test_bit_select_narrows_the_trace(soc):
-    out = soc("loads", "soc_top.req_i[9]")
+    out = soc("loads", "soc_top.req_i[1].data[0]")
     assert "soc_top.gen_chan[1].u_channel.req_i" in out
     assert "gen_chan[0]" not in out and "gen_chan[2]" not in out
     assert soc("loads", "soc_top.seed_i[0]").count("port .seed_i") == 1  # not the bridge
@@ -115,7 +115,7 @@ def test_fanin_depth_and_data_only(soc):
 
 def test_fanout_reaches_primary_output_through_register(soc):
     out = soc("fanout", "soc_top.seed_i", "--through-regs", "--depth", "10")
-    assert "soc_top.sum_q  (rtl/soc_top.sv:43 always_ff)" in out
+    assert "soc_top.sum_q  [reg @(posedge clk_i)]  (rtl/soc_top.sv:43 always_ff)" in out
     assert "soc_top.sum_o  [primary output]" in out
     stopped = soc("fanout", "soc_top.seed_i", "--depth", "10")
     assert "soc_top.sum_q  [reg @(posedge clk_i)]" in stopped
@@ -125,6 +125,8 @@ def test_fanout_reaches_primary_output_through_register(soc):
 def test_path(soc):
     out = soc("path", "soc_top.seed_i", "soc_top.sum_o").splitlines()
     assert out[0] == "soc_top.seed_i"
+    assert out[-1].startswith("note: this is the shortest path")
+    out = out[:-1]
     assert [ln.split()[1] for ln in out[1:]] == [
         "soc_top.u_producer.seed_i", "soc_top.bus_a.data", "soc_top.u_consumer_a.result_o",
         "soc_top.result_a_o", "soc_top.sum_w", "soc_top.sum_q", "soc_top.sum_o"]

@@ -58,6 +58,25 @@ def soc(tmp_path_factory) -> Scope:
     return scope
 
 
+@pytest.fixture(scope="session")
+def bound(tmp_path_factory) -> Scope:
+    """A small design with monitors attached by bind directives (tests/fixtures/bind)."""
+    scope = Scope(FIXTURES / "bind", tmp_path_factory.mktemp("bind") / "index.db")
+    scope.build_output = scope("build", "design.sv", "monitors.sv", "--top", "top")
+    return scope
+
+
+ZOO_FILES = ["zoo_pkg.sv", "zoo_if.sv", "zoo_leaf.sv", "zoo_top.sv", "zoo_tb.sv"]
+
+
+@pytest.fixture(scope="session")
+def zoo(tmp_path_factory) -> Scope:
+    """One of every construct we know how to index (tests/fixtures/zoo), self-checked."""
+    scope = Scope(FIXTURES / "zoo", tmp_path_factory.mktemp("zoo") / "index.db")
+    scope.build_output = scope("build", "--self-check", *ZOO_FILES, "--top", "zoo_top")
+    return scope
+
+
 @pytest.fixture
 def design(tmp_path):
     """Build an index from inline sources: design({"a.sv": "..."}, "--top", "a")."""
