@@ -386,8 +386,9 @@ def test_refs_says_that_only_elaborated_code_is_listed(design):
                         "  if (ON) begin : g_on assign y = a + p::K; end\n"
                         "  else begin : g_off assign y = a - p::K; end\nendmodule\n"})
     out = d("refs", "p::K")
-    assert "m.sv:5: read" in out and "m.sv:4" not in out
-    assert "note: only elaborated code is listed" in out
+    # the branch that is off is found by name, as a plain use
+    assert "m.sv:5: read" in out and "m.sv:4: use" in out
+    assert "note: uses in modules outside the tops" in out
     # a plain signal has no such blind spot worth a note
     assert "note:" not in d("refs", "m.a")
 

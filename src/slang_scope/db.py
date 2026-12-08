@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 DEFAULT_DB = os.path.join(".slang-scope", "index.db")
 
 SCHEMA = """
@@ -69,9 +69,10 @@ CREATE TABLE proc(id INTEGER PRIMARY KEY, body_id INTEGER, kind TEXT, seq INTEGE
 
 -- One flow per assignment (or per connection of a gate primitive, or per assertion: a flow
 -- of kind assert / assume / cover reads signals and writes none). ctx_id is the innermost
--- enclosing condition (if / case / loop), NULL when unconditional.
+-- enclosing condition (if / case / loop), NULL when unconditional. value is the right-hand
+-- side as written when it reads no signal (a literal, an enum value, a parameter).
 CREATE TABLE flow(id INTEGER PRIMARY KEY, proc_id INTEGER, body_id INTEGER, file_id INTEGER,
-                  line INTEGER, ctx_id INTEGER, kind TEXT);
+                  line INTEGER, ctx_id INTEGER, kind TEXT, value TEXT);
 
 -- What a flow touches. role: w (written), r (data read), c (control read: an index
 -- expression of the target), k (clock / event of the process).
@@ -83,8 +84,12 @@ CREATE TABLE access(flow_id INTEGER, role TEXT, sym_id INTEGER, fkind TEXT, fa T
 
 -- Condition contexts form a tree per process. A flow is controlled by the signals of its
 -- ctx and of every ancestor ctx; ctrl holds the signals each level adds (same target
--- encoding as access).
-CREATE TABLE ctx(id INTEGER PRIMARY KEY, parent INTEGER, proc_id INTEGER, body_id INTEGER);
+-- encoding as access). kind / text say which branch a level is: if (text = the condition,
+-- holds the flows of the true branch), else (child of an if), case (text = the selector),
+-- item (child of a case, text = the item expressions), default, loop. Only if / case /
+-- loop levels have ctrl rows.
+CREATE TABLE ctx(id INTEGER PRIMARY KEY, parent INTEGER, proc_id INTEGER, body_id INTEGER,
+                 kind TEXT, text TEXT);
 CREATE TABLE ctrl(ctx_id INTEGER, sym_id INTEGER, fkind TEXT, fa TEXT, fb TEXT,
                   lo INTEGER, hi INTEGER);
 
@@ -98,8 +103,22 @@ CREATE TABLE conn(id INTEGER PRIMARY KEY, child_id INTEGER, body_id INTEGER, por
 CREATE TABLE conn_sym(conn_id INTEGER, sym_id INTEGER, fkind TEXT, fa TEXT, fb TEXT,
                       lo INTEGER, hi INTEGER, off INTEGER);
 
--- Every source occurrence of a symbol. role: r w c p (port connection) x (other).
+-- Every source occurrence of a symbol. role: r w c k p (port connection) t (a type used in
+-- a declaration) x (other). For a parameter, w is an override at an instantiation.
 CREATE TABLE ref(sym_id INTEGER, file_id INTEGER, line INTEGER, col INTEGER, role TEXT);
+
+-- Generate constructs of a body, the branches that are off included. kind: if else case
+-- default loop. cond is the condition that selects the block, written with the body's
+-- parameters (else branches are negated: !(A)). count is 1 for a live block, 0 for one that
+-- is off, the number of iterations for a loop. contents lists what a block that is off
+-- would instantiate, as 'name:module' words.
+CREATE TABLE gen(body_id INTEGER, rel TEXT, kind TEXT, cond TEXT, count INTEGER,
+                 file_id INTEGER, line INTEGER, end_line INTEGER, contents TEXT);
+
+-- Regions between `ifdef / `ifndef / `elsif / `else / `endif, from a lexical scan. cond is
+-- what must hold for the region to be compiled: FOO, !FOO, !FOO && BAR. Nested regions each
+-- carry their own condition only.
+CREATE TABLE ifdef(file_id INTEGER, line INTEGER, end_line INTEGER, cond TEXT);
 
 CREATE TABLE macro(name TEXT, file_id INTEGER, line INTEGER, params TEXT, body TEXT);
 CREATE TABLE macro_use(name TEXT, file_id INTEGER, line INTEGER);
@@ -138,6 +157,8 @@ CREATE INDEX conn_sym_conn ON conn_sym(conn_id);
 CREATE INDEX conn_sym_sym ON conn_sym(sym_id);
 CREATE INDEX conn_sym_foreign ON conn_sym(fkind, fa, fb);
 CREATE INDEX ref_sym ON ref(sym_id);
+CREATE INDEX gen_body ON gen(body_id);
+CREATE INDEX ifdef_file ON ifdef(file_id);
 CREATE INDEX macro_name ON macro(name);
 CREATE INDEX macro_use_name ON macro_use(name);
 CREATE INDEX include_target ON include(target);
@@ -198,9 +219,17 @@ def open_ro(path: str | None) -> sqlite3.Connection:
 
 
 def stale_files(con: sqlite3.Connection, limit: int = 3) -> list[str]:
-    """Source files that changed (or vanished) after the index was built."""
+    """Source files and command files that changed (or vanished) after the build."""
+    import json
+
     out = []
-    for path, mtime, size in con.execute("SELECT path, mtime, size FROM file"):
+    rows = list(con.execute("SELECT path, mtime, size FROM file"))
+    extra = con.execute("SELECT value FROM meta WHERE key='inputs'").fetchone()
+    if extra and extra[0]:
+        rows += [tuple(r) for r in json.loads(extra[0])]
+    for path, mtime, size in rows:
+        if mtime is None:
+            continue  # not a file at build time either (a buffer slang made for -D)
         try:
             st = os.stat(path)
         except OSError:
@@ -211,3 +240,35 @@ def stale_files(con: sqlite3.Connection, limit: int = 3) -> list[str]:
         if len(out) >= limit:
             break
     return out
+
+
+def build_recipe(path: str) -> tuple[list[str], str, bool]:
+    """(slang arguments, working directory, self-check) an index was built with. Works on
+    an index of any schema version: rebuilding is how one gets a current one."""
+    import shlex
+
+    if not os.path.exists(path):
+        raise IndexError_(f"no index at {path}: run `slang-scope build <slang args>` first")
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        meta = dict(con.execute("SELECT key, value FROM meta"))
+    except sqlite3.Error as ex:
+        raise IndexError_(f"{path} is not a slang-scope index: {ex}") from ex
+    finally:
+        con.close()
+    if not meta.get("args") or not meta.get("cwd"):
+        raise IndexError_(f"index {path} does not record how it was built: run "
+                          "`slang-scope build <slang args>`")
+    return shlex.split(meta["args"]), meta["cwd"], bool(meta.get("selfcheck"))
+
+
+def is_stale(path: str) -> bool:
+    """Whether an index is older than its sources, or was written by another version."""
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        ver = con.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+        return ver is None or ver[0] != SCHEMA_VERSION or bool(stale_files(con, 1))
+    except sqlite3.Error:
+        return True
+    finally:
+        con.close()

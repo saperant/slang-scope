@@ -24,6 +24,43 @@ USE = re.compile(r"`([A-Za-z_]\w*)")
 COND = re.compile(r"`(?:ifdef|ifndef|elsif)[ \t]+([A-Za-z_]\w*)")
 
 
+BRANCH = re.compile(r"`(ifdef|ifndef|elsif|else|endif)\b[ \t]*([^\n]*)")
+
+
+def regions(text: str, line_of) -> list[tuple[int, int, str]]:
+    """(first line, last line, condition) of each conditional region of a file whose
+    comments are already blanked. The condition is what must hold for the region to be
+    compiled: FOO, !FOO, !FOO && BAR for an `elsif."""
+    out = []
+    stack: list[list] = []  # [conditions of the earlier branches negated, current, line]
+
+    def close(line: int) -> None:
+        negs, cur, start = stack[-1]
+        cond = " && ".join(negs + ([cur] if cur else []))
+        if line - 1 >= start + 1:
+            out.append((start + 1, line - 1, cond))
+
+    for m in BRANCH.finditer(text):
+        word, rest = m.group(1), " ".join(m.group(2).split())
+        line = line_of(m.start())
+        if word in ("ifdef", "ifndef"):
+            name = rest.split()[0] if rest and not rest.startswith("(") else rest
+            stack.append([[], name if word == "ifdef" else f"!{name}", line])
+        elif not stack:
+            continue
+        elif word == "endif":
+            close(line)
+            stack.pop()
+        else:
+            close(line)
+            negs, cur, _ = stack[-1]
+            if cur:
+                negs.append(cur[1:] if cur.startswith("!") else f"!{cur}")
+            name = rest.split()[0] if rest and not rest.startswith("(") else rest
+            stack[-1] = [negs, name if word == "elsif" else None, line]
+    return out
+
+
 def blank(match: re.Match) -> str:
     """Replace a comment with spaces, keeping newlines so that line numbers survive."""
     text = match.group(0)
@@ -33,7 +70,8 @@ def blank(match: re.Match) -> str:
 
 
 def scan(text: str):
-    """Yield ('define', name, line, params, body) and ('use', name, line)."""
+    """Yield ('define', name, line, params, body), ('use', name, line) and
+    ('region', first line, last line, condition)."""
     text = COMMENT.sub(blank, text)
     starts = [0]
     for m in re.finditer(r"\n", text):
@@ -49,6 +87,8 @@ def scan(text: str):
                 hi = mid
         return lo + 1
 
+    for first, last, cond in regions(text, line_of):
+        yield ("region", first, last, cond)
     for m in DEFINE.finditer(text):
         body = " ".join(m.group(3).replace("\\\n", " ").split())
         yield ("define", m.group(1), line_of(m.start()), m.group(2), body[:300])
@@ -61,7 +101,7 @@ def scan(text: str):
 
 def index(ix, drv) -> None:
     con = ix.con
-    macros, uses = [], []
+    macros, uses, conds = [], [], []
     for path, fid in list(ix.files.items()):
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
@@ -73,10 +113,13 @@ def index(ix, drv) -> None:
         for item in scan(text):
             if item[0] == "define":
                 macros.append((item[1], fid, item[2], item[3], item[4]))
+            elif item[0] == "region":
+                conds.append((fid, item[1], item[2], item[3]))
             else:
                 uses.append((item[1], fid, item[2]))
     con.executemany("INSERT INTO macro VALUES (?,?,?,?,?)", macros)
     con.executemany("INSERT INTO macro_use VALUES (?,?,?)", uses)
+    con.executemany("INSERT INTO ifdef VALUES (?,?,?,?)", conds)
     includes = []
     for tree in drv.syntaxTrees:
         try:

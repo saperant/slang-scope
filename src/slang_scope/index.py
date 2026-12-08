@@ -7,6 +7,7 @@ processes and data flow are stored once per body, and the instance tree refers t
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import sys
@@ -19,6 +20,7 @@ from pyslang import ast
 from . import __version__, db
 
 SK, EK, STK = ast.SymbolKind, ast.ExpressionKind, ast.StatementKind
+YK = pyslang.syntax.SyntaxKind
 SKIP = ast.VisitAction.Skip
 
 MAX_INSTANCES = 5_000_000
@@ -56,6 +58,11 @@ ASSERT_KIND = {
     ast.AssertionKind.CoverProperty: "cover", ast.AssertionKind.CoverSequence: "cover",
     ast.AssertionKind.Restrict: "assume", ast.AssertionKind.Expect: "assert",
 }
+# kinds of symbol whose uses are also recorded from the syntax tree, by name
+DECL_REF_KINDS = {"param": "x", "localparam": "x", "enum": "x", "function": "x",
+                  "typedef": "t", "typeparam": "t"}
+LITERALS = tuple(getattr(EK, n) for n in ("IntegerLiteral", "UnbasedUnsizedIntegerLiteral")
+                 if hasattr(EK, n))
 LOOPS = (STK.ForLoop, STK.RepeatLoop, STK.ForeachLoop, STK.WhileLoop, STK.DoWhileLoop,
          STK.ForeverLoop)
 
@@ -93,6 +100,7 @@ class Body:
         self.sub_rels: list[str] = []  # 'name.' of each function / task
         self.subs: list = []
         self.rels: set[str] = set()  # names of the signals, to keep them unique
+        self.var_inits: list = []
 
 
 class Indexer:
@@ -111,6 +119,8 @@ class Indexer:
         self.buf_file: dict[int, int | None] = {}
         self.buf_text: dict[int, str | None] = {}
         self.symid: dict = {}  # Symbol -> sym id, all bodies
+        self.symkind: dict[int, str] = {}
+        self.decl_names: dict = {}  # definition syntax -> identifiers in its declarations
         self.body_ids: dict = {}  # body Symbol -> body id
         self.body_rows: dict[int, list] = {}
         self.indexed: set[int] = set()
@@ -139,7 +149,7 @@ class Indexer:
         # row buffers
         self.rows: dict[str, list] = {
             k: [] for k in ("sym", "child", "child_ifconn", "proc", "flow", "access", "conn",
-                            "conn_sym", "ref", "ctx", "ctrl", "field", "type")
+                            "conn_sym", "ref", "ctx", "ctrl", "field", "type", "gen")
         }
 
     # ---------------------------------------------------------------- utilities
@@ -283,6 +293,7 @@ class Indexer:
         B.syms[s] = sid
         B.symrow[sid] = row
         self.symid[s] = sid
+        self.symkind[sid] = kind
         return sid
 
     def struct_type(self, s) -> int | None:
@@ -360,6 +371,11 @@ class Indexer:
             except Exception:
                 pass
             return SKIP
+        try:
+            if s.initializer is not None:
+                B.var_inits.append(s)
+        except Exception:
+            pass
         return None
 
     def on_param(self, B: Body, s):
@@ -797,12 +813,18 @@ class Indexer:
     # ------------------------------------------------------------------- flows
 
     def add_flow(self, B: Body, proc_id: int, location, targets, reads, ctrl, clocks=(),
-                 ctx: int | None = None, kind: str | None = None) -> None:
+                 ctx: int | None = None, kind: str | None = None, rhs=None) -> None:
+        """rhs: the right-hand side expression; its text is kept when it reads no signal."""
         if not targets and kind is None:
             return
         fid = self.new_id("flow")
         f, line, _ = self.loc(location)
-        self.rows["flow"].append((fid, proc_id, B.id, f, line, ctx, kind))
+        value = None
+        if rhs is not None and not any(self.target(B, r[0]) is not None for r in reads):
+            value = self.text(rhs)
+            if value is not None:
+                value = squash(value, 60)
+        self.rows["flow"].append((fid, proc_id, B.id, f, line, ctx, kind, value))
         self.emit("access", fid, "w", B, targets)
         self.emit("access", fid, "r", B, reads)
         if ctrl:
@@ -814,18 +836,25 @@ class Indexer:
         targets: list = []
         idx: list = []
         self.lvalue(e.left, targets, idx)
-        reads = self.leaves(e.right, idx)
+        sel: list = []
+        reads = self.leaves(e.right, sel)
+        rhs = e.right
         try:
             if e.isCompound:
                 reads = reads + targets
+                rhs = None
         except Exception:
             pass
+        if any(self.target(B, r[0]) is not None for r in sel):
+            rhs = None  # a ?: on a signal: not one constant
+        idx += sel
         self.note_refs(B, targets, "w")
         self.note_refs(B, reads, "r")
         self.note_refs(B, idx, "c")
         for t in targets:
             written.add(t[0])
-        self.add_flow(B, proc_id, e.sourceRange.start, targets, reads, idx, clocks, ctx)
+        self.add_flow(B, proc_id, e.sourceRange.start, targets, reads, idx, clocks, ctx,
+                      rhs=rhs)
 
     def assert_parts(self, st):
         """(kind, clock timing control or None, clock leaves, disable leaves, read leaves)."""
@@ -860,7 +889,8 @@ class Indexer:
         self.note_refs(B, clk, "k")
         self.add_flow(B, pid, st.sourceRange.start, [], reads, dis, clk, ctx, kind)
 
-    def cond(self, B: Body, pid: int, ctx: int | None, *exprs) -> int | None:
+    def cond(self, B: Body, pid: int, ctx: int | None, *exprs, kind: str | None = None,
+             text: str | None = None) -> int | None:
         """Open a condition context below ctx for the signals these expressions read."""
         items: list = []
         for e in exprs:
@@ -873,8 +903,47 @@ class Indexer:
         if not self.emit("ctrl", cid, None, B, items):
             self.next_id["ctx"] -= 1
             return ctx
-        self.rows["ctx"].append((cid, ctx, pid, B.id))
+        self.rows["ctx"].append((cid, ctx, pid, B.id, kind, text))
         return cid
+
+    def branch(self, B: Body, pid: int, ctx: int | None, parent: int | None, kind: str,
+               text: str | None = None) -> int | None:
+        """A level that only says which branch of ctx its flows are in. parent is the
+        context the condition was opened in: when they are the same, the condition reads no
+        signal and there is nothing to hang the branch on."""
+        if ctx is None or ctx == parent:
+            return ctx
+        cid = self.new_id("ctx")
+        self.rows["ctx"].append((cid, ctx, pid, B.id, kind, text))
+        return cid
+
+    def named_case(self, st) -> bool:
+        """A case over an enum or a constant, or whose items are all enum values /
+        parameters."""
+        try:
+            sel = st.expr
+            while sel.kind == EK.Conversion:
+                sel = sel.operand
+            if sel.type.isEnum or sel.kind in LITERALS:
+                return True  # case (1'b1): the items are the conditions
+            n = 0
+            for item in st.items:
+                for e in item.expressions:
+                    while e.kind == EK.Conversion:
+                        e = e.operand
+                    if e.kind != EK.NamedValue or e.symbol.kind not in (SK.EnumValue,
+                                                                        SK.Parameter):
+                        return False
+                    n += 1
+            return n > 0
+        except Exception:
+            return False
+
+    def texts(self, exprs, limit: int = 80, sep: str = ", ") -> str | None:
+        parts = [self.text(e) for e in exprs if e is not None]
+        if not parts or any(p is None for p in parts):
+            return None
+        return squash(sep.join(parts), limit)
 
     def const_cond(self, exprs) -> bool | None:
         """Value of an if condition that slang folded to a constant, else None."""
@@ -945,27 +1014,34 @@ class Indexer:
                 if live is not None:
                     self.walk(B, pid, live, ctx, clocks, written)
                 return
-            c = self.cond(B, pid, ctx, *exprs)
+            c = self.cond(B, pid, ctx, *exprs, kind="if", text=self.texts(exprs, sep=" &&& "))
             self.walk(B, pid, st.ifTrue, c, clocks, written)
             if st.ifFalse is not None:
-                self.walk(B, pid, st.ifFalse, c, clocks, written)
+                self.walk(B, pid, st.ifFalse, self.branch(B, pid, c, ctx, "else"), clocks,
+                          written)
         elif k == STK.Case:
             exprs = [st.expr]
             for item in st.items:
                 exprs.extend(item.expressions)
-            c = self.cond(B, pid, ctx, *exprs)
+            c = self.cond(B, pid, ctx, *exprs, kind="case", text=self.texts([st.expr]))
+            # which item a flow is under is kept for cases over named values (states), not
+            # for address decoders: those have one item per assignment
+            named = c != ctx and self.named_case(st)
             for item in st.items:
-                self.walk(B, pid, item.stmt, c, clocks, written)
+                ic = self.branch(B, pid, c, ctx, "item",
+                                 self.texts(item.expressions)) if named else c
+                self.walk(B, pid, item.stmt, ic, clocks, written)
             if st.defaultCase is not None:
-                self.walk(B, pid, st.defaultCase, c, clocks, written)
+                dc = self.branch(B, pid, c, ctx, "default") if named else c
+                self.walk(B, pid, st.defaultCase, dc, clocks, written)
         elif k in LOOPS:
             c = ctx
             if k == STK.ForLoop:
-                c = self.cond(B, pid, ctx, st.stopExpr)
+                c = self.cond(B, pid, ctx, st.stopExpr, kind="loop")
             elif k in (STK.WhileLoop, STK.DoWhileLoop):
-                c = self.cond(B, pid, ctx, st.cond)
+                c = self.cond(B, pid, ctx, st.cond, kind="loop")
             elif k == STK.RepeatLoop:
-                c = self.cond(B, pid, ctx, st.count)
+                c = self.cond(B, pid, ctx, st.count, kind="loop")
             self.walk(B, pid, st.body, c, clocks, written)
         elif k in (STK.ImmediateAssertion, STK.ConcurrentAssertion):
             self.on_assert(B, pid, st, ctx)
@@ -978,7 +1054,7 @@ class Indexer:
                 self.note_refs(B, sel, "c")
                 written.add(v)
                 self.add_flow(B, pid, v.location, [(v, None, None, v.location)], reads, sel,
-                              clocks, ctx)
+                              clocks, ctx, rhs=None if sel else v.initializer)
                 sid = B.syms.get(v)
                 if sid is not None:
                     B.no_slang_driver.add(sid)
@@ -1160,13 +1236,16 @@ class Indexer:
             self.warn(f"assign walk failed in {ca.hierarchicalPath}: {ex!r}")
         self.fallback_flow(B, pid, ca, aprocs.get(ca), written)
 
-    def index_net_init(self, B: Body, net) -> None:
-        pid = self.add_proc(B, "assign", 0, None, net)
+    def index_net_init(self, B: Body, net, kind: str = "assign") -> None:
+        """`wire w = a & b;` is a continuous assignment; `logic v = 1'b0;` at module level
+        is an initial value."""
+        pid = self.add_proc(B, kind, 0, None, net)
         sel: list = []
         reads = self.leaves(net.initializer, sel)
         self.note_refs(B, reads, "r")
         self.note_refs(B, sel, "c")
-        self.add_flow(B, pid, net.location, [(net, None, None, net.location)], reads, sel)
+        self.add_flow(B, pid, net.location, [(net, None, None, net.location)], reads, sel,
+                      rhs=None if sel else net.initializer)
         sid = B.syms.get(net)
         if sid is not None:
             B.no_slang_driver.add(sid)
@@ -1243,6 +1322,7 @@ class Indexer:
         self.rows["child"].append((cid, B.id, crel, crel.rsplit(".", 1)[-1], i.definition.name,
                                    cbid, fid, line, self.bind_target(i)))
         B.child_rels.append(crel)
+        self.param_overrides(i)
         for pc in i.portConnections:
             try:
                 self.index_conn(B, cid, pc, (fid, line))
@@ -1345,10 +1425,161 @@ class Indexer:
             pass
 
     def on_genblock(self, B: Body, g):
+        try:
+            self.note_gen(B, g)
+        except Exception as ex:
+            self.warn(f"generate block {g.hierarchicalPath}: {ex!r}")
         if g.isUninstantiated:
             return SKIP
         B.scopes.append(g)
         return None
+
+    def on_genarray(self, B: Body, a):
+        """A generate loop: one row, with the number of iterations that exist."""
+        try:
+            syn = a.syntax
+            n = sum(1 for e in a if e.kind == SK.GenerateBlock and not e.isUninstantiated)
+            head = None
+            if syn is not None and syn.kind == YK.LoopGenerate:
+                head = (f"for ({'genvar ' if syn.genvar else ''}{str(syn.identifier).strip()} = "
+                        f"{squash(str(syn.initialExpr))}; {squash(str(syn.stopExpr))}; "
+                        f"{squash(str(syn.iterationExpr))})")
+            fid, line, _ = self.loc(a.location)
+            self.rows["gen"].append((B.id, self.rel(B, a), "loop", head, n, fid, line,
+                                     self.end_line(a) or line,
+                                     None if n else self.gen_contents(syn)))
+        except Exception as ex:
+            self.warn(f"generate loop {a.hierarchicalPath}: {ex!r}")
+        return None
+
+    def note_gen(self, B: Body, g) -> None:
+        syn = g.syntax
+        if syn is None:
+            return
+        p = syn.parent
+        if p is None or p.kind == YK.LoopGenerate:
+            return  # an iteration: the loop has the row
+        kind = cond = None
+        if p.kind == YK.IfGenerate:
+            kind, cond = "if", self.gen_chain(p) + [f"({squash(str(p.condition))})"]
+        elif p.kind == YK.ElseClause and p.parent is not None and p.parent.kind == YK.IfGenerate:
+            kind, cond = "else", self.gen_chain(p.parent) + [
+                f"!({squash(str(p.parent.condition))})"]
+        elif p.kind in (YK.StandardCaseItem, YK.DefaultCaseItem) and p.parent is not None \
+                and p.parent.kind == YK.CaseGenerate:
+            sel = squash(str(p.parent.condition))
+            if p.kind == YK.DefaultCaseItem:
+                kind, cond = "default", [f"({sel}) matches no case item"]
+            else:
+                items = [squash(str(e)) for e in p.expressions if isinstance(
+                    e, pyslang.syntax.SyntaxNode)]
+                kind, cond = "case", [f"({sel}) == " + " or ".join(items)]
+        if kind is None:
+            return
+        fid, line, _ = self.loc(syn.sourceRange.start)
+        dead = g.isUninstantiated
+        self.rows["gen"].append((B.id, self.rel(B, g), kind, " && ".join(cond), 0 if dead else 1,
+                                 fid, line, self.loc(syn.sourceRange.end)[1] or line,
+                                 self.gen_contents(syn) if dead else None))
+
+    def gen_chain(self, ifgen) -> list[str]:
+        """Conditions of the `if`s that an `else if` hangs below, negated."""
+        out: list[str] = []
+        node = ifgen
+        for _ in range(64):
+            p = node.parent
+            if p is None or p.kind != YK.ElseClause or p.parent is None \
+                    or p.parent.kind != YK.IfGenerate:
+                break
+            node = p.parent
+            out.insert(0, f"!({squash(str(node.condition))})")
+        return out
+
+    def gen_contents(self, syn) -> str | None:
+        """What a block that is off would instantiate: 'name:module' words."""
+        if syn is None:
+            return None
+        found: list[str] = []
+
+        def on_inst(node):
+            module = str(node.type).strip()
+            for i in node.instances:
+                decl = getattr(i, "decl", None)
+                name = decl.name.valueText if decl is not None else ""
+                found.append(f"{name}:{module}")
+
+        syn.visit(lookup_table={YK.HierarchyInstantiation: on_inst})
+        return " ".join(found)[:2000] if found else None
+
+    # ------------------------------------------------- references in declarations
+
+    def decl_idents(self, syn) -> dict[str, list[tuple]]:
+        """name -> [(file id, line, col)] of every name used in the text of a definition.
+        The AST walk misses the ones in declarations, parameter assignments and generate
+        conditions (slang resolves them into types and constants) and everything in a
+        generate branch that is off."""
+        got = self.decl_names.get(syn)
+        if got is not None:
+            return got
+        got = {}
+        self.decl_names[syn] = got
+
+        def ident(node):
+            tok = node.getFirstToken()
+            fid, line, col = self.loc(tok.location)
+            if fid is not None:
+                got.setdefault(tok.valueText, []).append((fid, line, col))
+
+        def scoped(node):
+            fid, line, col = self.loc(node.getLastToken().location)
+            if fid is not None:
+                got.setdefault("".join(str(node).split()), []).append((fid, line, col))
+            return SKIP
+
+        syn.visit(lookup_table={YK.IdentifierName: ident, YK.IdentifierSelectName: ident,
+                                YK.ScopedName: scoped})
+        return got
+
+    def decl_refs(self, B: Body, scope, syn) -> None:
+        """References to parameters, types, enum values and functions, by name."""
+        if syn is None:
+            return
+        rows = self.rows["ref"]
+        have = {(r[0], r[1], r[2], r[3]) for r in rows}
+        for name, places in self.decl_idents(syn).items():
+            try:
+                s = scope.lookupName(name)
+                sid = self.symid.get(s) if s is not None else None
+                role = DECL_REF_KINDS.get(self.symkind.get(sid)) if sid is not None else None
+                own = self.loc(s.location) if role is not None else None
+            except Exception:
+                continue
+            if role is None:
+                continue
+            for fid, line, col in places:
+                key = (sid, fid, line, col)
+                if key not in have and own != (fid, line, col):
+                    have.add(key)
+                    rows.append((sid, fid, line, col, role))
+
+    def param_overrides(self, i) -> None:
+        """`#(.Width(8))`: the name is a use of the child's parameter, as a write."""
+        try:
+            syn = i.syntax
+            inst = syn.parent if syn is not None else None
+            if inst is None or inst.kind != YK.HierarchyInstantiation or inst.parameters is None:
+                return
+            body = i.canonicalBody or i.body
+            for a in inst.parameters.parameters:
+                if getattr(a, "kind", None) != YK.NamedParamAssignment:
+                    continue
+                s = body.find(a.name.valueText)
+                if s is not None:
+                    fid, line, col = self.loc(a.name.location)
+                    if fid is not None:
+                        self.pending_refs.append((s, fid, line, col, "w"))
+        except Exception as ex:
+            self.warn(f"parameter assignments of {i.hierarchicalPath}: {ex!r}")
 
     def on_port(self, B: Body, p):
         B.ports.append(p)
@@ -1372,6 +1603,7 @@ class Indexer:
             SK.InterfacePort: lambda s: self.on_ifport(B, s),
             SK.Port: lambda s: self.on_port(B, s),
             SK.GenerateBlock: lambda s: self.on_genblock(B, s),
+            SK.GenerateBlockArray: lambda s: self.on_genarray(B, s),
             SK.ProceduralBlock: defer(B.procs),
             SK.ContinuousAssign: defer(B.assigns),
             SK.PrimitiveInstance: defer(B.gates),
@@ -1426,6 +1658,11 @@ class Indexer:
                 self.index_net_init(B, net)
             except Exception as ex:
                 self.warn(f"net initializer {net.hierarchicalPath}: {ex!r}")
+        for var in B.var_inits:
+            try:
+                self.index_net_init(B, var, "initial")
+            except Exception as ex:
+                self.warn(f"variable initializer {var.hierarchicalPath}: {ex!r}")
         for ca in B.assigns:
             self.index_assign(B, ca, aprocs)
         for p in B.procs:
@@ -1445,6 +1682,10 @@ class Indexer:
                 self.index_subroutine(B, sub, aprocs)
             except Exception as ex:
                 self.warn(f"subroutine {sub.hierarchicalPath}: {ex!r}")
+        try:
+            self.decl_refs(B, body, inst.definition.syntax)
+        except Exception as ex:
+            self.warn(f"declaration references in {inst.hierarchicalPath}: {ex!r}")
         if self.check:
             self.self_check(B)
 
@@ -1502,6 +1743,12 @@ class Indexer:
         self.visit_body(B, scope, top_level=True)
         if not B.syms and kind == "unit":
             del self.body_rows[bid]
+            return
+        try:
+            if kind == "package":
+                self.decl_refs(B, scope, scope.syntax)
+        except Exception as ex:
+            self.warn(f"declaration references in {name}: {ex!r}")
 
     # ---------------------------------------------------------------- the rest
 
@@ -1526,8 +1773,9 @@ class Indexer:
 
     def flush(self) -> None:
         marks = {
-            "sym": 13, "child": 9, "child_ifconn": 5, "proc": 8, "flow": 7, "access": 8,
-            "conn": 8, "conn_sym": 8, "ref": 5, "ctx": 4, "ctrl": 7, "field": 5, "type": 6,
+            "sym": 13, "child": 9, "child_ifconn": 5, "proc": 8, "flow": 8, "access": 8,
+            "conn": 8, "conn_sym": 8, "ref": 5, "ctx": 6, "ctrl": 7, "field": 5, "type": 6,
+            "gen": 9,
         }
         for table, n in marks.items():
             rows = self.rows[table]
@@ -1645,6 +1893,7 @@ class Indexer:
             except Exception as ex:
                 self.warn(f"body {inst.hierarchicalPath}: {ex!r}\n{traceback.format_exc()}")
             self.flush()
+        done: set = set()
         for s, fid, line, col, role in self.pending_refs:
             try:
                 if s.kind == SK.ModportPort:
@@ -1652,7 +1901,8 @@ class Indexer:
                 sid = self.symid.get(s)
             except Exception:
                 sid = None
-            if sid is not None:
+            if sid is not None and (sid, fid, line, col, role) not in done:
+                done.add((sid, fid, line, col, role))
                 self.rows["ref"].append((sid, fid, line, col, role))
         self.flush()
         missing = [r for bid, r in self.body_rows.items() if bid not in self.indexed]
@@ -1743,6 +1993,21 @@ def make_driver(args: list[str]):
     return drv, problems
 
 
+def command_files(args: list[str]) -> list[list]:
+    """[path, mtime, size] of the command files named in the arguments: when one of them
+    changes, the list of sources may have, so the index is stale."""
+    out = []
+    for n, a in enumerate(args[:-1]):
+        if a in ("-f", "-F", "-C"):
+            path = os.path.abspath(args[n + 1])
+            try:
+                st = os.stat(path)
+                out.append([path, st.st_mtime, st.st_size])
+            except OSError:
+                out.append([path, None, None])
+    return out
+
+
 def build(args: list[str], db_path: str, *, quiet: bool = False, check: bool = False) -> dict:
     """Elaborate the design described by slang arguments and write the index.
 
@@ -1775,6 +2040,7 @@ def build(args: list[str], db_path: str, *, quiet: bool = False, check: bool = F
     except Exception as ex:
         ix.warn(f"preprocessor facts: {ex!r}")
     stats.update(
+        inputs=json.dumps(command_files(args)),
         load_problems="\n".join(problems),
         schema=db.SCHEMA_VERSION,
         version=__version__,

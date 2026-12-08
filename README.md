@@ -6,7 +6,8 @@ code bases.
 
 Text search cannot answer the questions that matter in RTL: which parameter values an
 instance got, which generate branch is active, what drives a signal three levels up the
-hierarchy, which monitors a bind directive attached. slang-scope elaborates the design once, stores the result as facts in SQLite, and
+hierarchy, which monitors a bind directive attached, which registers sample another clock
+domain. slang-scope elaborates the design once, stores the result as facts in SQLite, and
 answers each query in about 50 ms with a few grep-style lines.
 
 ```
@@ -29,6 +30,17 @@ soc_top.result_b_o  out port logic[7:0]  in soc_top, declared rtl/soc_top.sv:14
         <- soc_top.u_bridge.seed_i  (rtl/bridge.sv:8 port)
     <? soc_top.bus_b.valid  (rtl/consumer.sv:9 always_comb)
     ...
+
+$ slang-scope fsm channel
+rtl/channel.sv:10: soc_top.gen_chan[0].u_channel.state_q  fsm, 3 states (soc_pkg::state_e), next state in state_d, reset to StIdle  (x4 instances)
+    StIdle -> StRun             if req_i.valid  (rtl/channel.sv:18)
+    StRun -> StDone             if empty  (rtl/channel.sv:21)
+    StDone (default) -> StIdle  (rtl/channel.sv:23)
+
+$ slang-scope whynot ibex_multdiv_slow
+rtl/ibex_ex_block.sv:130: generate block gen_multdiv_slow in ibex_ex_block is off: it needs (RV32M == RV32MSlow), with RV32M = 2 (set by the instantiation)
+    in ibex_top.u_ibex_core.ex_block_i
+    it would instantiate: multdiv_i (ibex_multdiv_slow)
 ```
 
 ## Install and run
@@ -50,9 +62,10 @@ agents: which command answers which question, and how to read the output.
 | Command | Answers |
 |---|---|
 | `build [--self-check] <slang args>` | elaborate and write `.slang-scope/index.db` |
+| `rebuild [--if-stale]` | the same build again, from any directory; every query takes `--rebuild-if-stale` |
 | `status`, `files`, `diags` | what the index holds, what slang complained about, staleness |
 | `def NAME` | where a module, signal, parameter, type, enum value, function or macro is defined |
-| `refs NAME` | every use, tagged read / write / ctrl / port / inst / type / macro |
+| `refs NAME` | every use, tagged read / write / ctrl / port / inst / type / macro; for a parameter also port widths, generate conditions and overrides (`--role w`) |
 | `insts MODULE` | instantiation sites with resolved parameters |
 | `tree [PATH]` | instance hierarchy, identical siblings folded, bound instances marked |
 | `binds [PATTERN]` | bind directives and the instances each one created |
@@ -63,6 +76,12 @@ agents: which command answers which question, and how to read the output.
 | `path A B` | shortest path, data and control steps told apart (`--data-only`, `--avoid SIGNAL`) |
 | `asserts [INSTANCE]` | assertions, assumptions and covers, with the signals they read |
 | `regs [INSTANCE]` | flops and latches with clock and asynchronous reset (`--roots`: where those are generated; `--no-binds`: without monitors) |
+| `cdc [INSTANCE]` | registers fed from another clock domain, each tagged sync / 1-flop / logic (`--unsynced`; `--resets`: reset domains) |
+| `check [INSTANCE]` | combinational loops, variables with several drivers, undriven and unread signals, floating inputs, flops without a reset value (`--only CATEGORY`) |
+| `fsm [INSTANCE]` | state machines: states, reset state, transitions with their conditions |
+| `whynot NAME` | why an instance, block or module is not in the design: the generate branch that is off and the parameter behind it, a skipped `` `ifdef ``, a module outside the tops (also `file:line`) |
+| `names NAME` | what a signal is called after synthesis (SDC, flattened, Yosys), and back from a netlist or timing-report name to the RTL |
+| `diff OLD.db [INSTANCE]` | what changed since an older index: instances, parameters, ports, signals, drivers, connections |
 | `graph [INSTANCE]` | signal-flow edges as text or networkx node-link JSON |
 | `macros`, `includes` | preprocessor |
 | `sql`, `schema` | everything else |
@@ -94,6 +113,11 @@ d.path("soc_top.seed_i", "soc_top.sum_o")
 d.registers("soc_top.u_bridge")          # clock and reset per register
 d.assertions("soc_top")                  # with the signals each one reads
 d.binds()                                # instances that bind directives created
+for c in d.crossings():                  # clock domain crossings (resets=True: reset domains)
+    c.signal, c.source, c.kind, c.src_domain, c.dst_domain
+d.findings("soc_top", only=["unread"])   # .category .path .text .file .line .instances
+for m in d.state_machines():             # .signal .next .states .reset .transitions .notes
+    m.transitions                        # (from, to, condition, file, line)
 
 g = d.graph("soc_top.u_bridge")          # networkx.MultiDiGraph (pip install slang-scope[graph])
 ```
@@ -121,9 +145,37 @@ What a Verdi NPI script usually asks for, and where it is here:
 | assertions and what they monitor | `Design.assertions()`, `asserts` |
 | bind-inserted instances | `Design.binds()`, `Instance.bind`, `Step.bound`, `binds` |
 | clock domain of a register | `Design.registers()`, `Signal.source()`, `regs --roots` |
+| registers that cross clock domains | `Design.crossings()`, `cdc` |
+| state machines | `Design.state_machines()`, `fsm` |
+| name of a signal in the netlist | `names` |
 
 Not covered: anything that needs simulation results (waveform values, active drivers at a
-time) and coverage data.
+time) and coverage data. Reading a VCD / FST next to the index is a possible addition; it
+would bring a dependency, so it is left for later.
+
+## Reviewing a change
+
+`diff` compares two indexes, so a review can ask what a change did to the design instead of
+to the text:
+
+```
+git worktree add /tmp/base main
+(cd /tmp/base && slang-scope build --db /tmp/base.db -f files.f --top soc_top)
+slang-scope build -f files.f --top soc_top
+slang-scope diff /tmp/base.db
+```
+
+```
+~param    soc_top.gen_chan[0].u_channel.u_fifo.Depth  2 -> 4  (and 3 more instances)
+~signal   soc_top.gen_chan[0].u_channel.u_fifo.count_q  var logic[1:0] -> var logic[2:0]  (and 3 more instances)
+~drivers  soc_top.gen_chan[0].u_channel.state_d  4 -> 4 drivers
+      - always_comb = StDone if empty state_q
+      + always_comb = StDone if empty req_i state_q  (and 3 more instances)
++inst     soc_top.u_consumer_c  consumer
+```
+
+Lines that only moved are not a difference; an assignment that reads another signal, or
+sits under another condition, is. A change inside a module is listed once per elaboration.
 
 ## How it works
 
@@ -136,6 +188,18 @@ Each assignment is one *flow* with the signals it writes, reads as data, and rea
 control (enclosing `if` / `case` conditions, stored once per condition, and index
 expressions). Tracing walks (instance, signal) pairs and crosses instance boundaries
 through port connections, interface port bindings and hierarchical references.
+
+The conditions form a tree per process, and the tree keeps which branch a flow is in: the
+`else` of an `if`, the item of a `case` over an enum or over named constants. With the
+right-hand side of each assignment that is a constant, that is all `fsm` needs. `cdc` and
+the loop search of `check` walk the same driver relation as `fanin`, once per signal
+(Tarjan's algorithm: a combinational loop is a strongly connected component, and every
+signal in one has the same set of source registers).
+
+Generate constructs are stored with their condition whether they are on or off, and the
+`` `ifdef `` regions of every file come from a lexical scan; `whynot` reads those. References
+to parameters, types, enum values and functions are completed from the syntax tree by name,
+because slang folds them into types and constants before the AST exists.
 
 `slang-scope schema` prints the tables; `slang-scope sql` queries them directly.
 
@@ -150,13 +214,16 @@ through port connections, interface port bindings and hierarchical references.
 | clangd hover, pahole | resolved facts: widths, parameter values, connections |
 | aider repo map | budgeted output: every command has a row limit and says what it cut |
 | Yosys `%ci` / `%co`, SDC `all_fanin` | cones that stop at registers |
+| lint and CDC tools (Verilator, SpyGlass) | `check` and `cdc`: a small fixed set of structural findings, each with its blind spots stated |
+| `git diff`, `nm` across two builds | `diff`: compare facts, not text |
 
 Left out on purpose: an interactive UI, an LSP server (slang-server exists), trigram text
 search (`rg` exists), structural pattern rewriting, a daemon.
 
 ## Tested how
 
-- About 300 tests: a multi-file fixture design, a bind fixture, a "zoo" with one of every
+- About 350 tests: a multi-file fixture design, a bind fixture, a two-clock fixture with
+  one of every crossing and finding, a "zoo" with one of every
   construct (generate if / case / for, interface arrays, generic interface ports, instance
   arrays, unions, type parameters, tri-states, gates, UDPs, tasks, queues, programs,
   checkers, covergroups, aliases), and one inline regression test for every failure seen on
@@ -185,7 +252,12 @@ On an 8-core laptop, pyslang 12.2:
 | OpenTitan with its 60 bind files | 40 116 | 4 107 | 9 s | 127 MB |
 
 `--self-check` adds slang's analysis pass to the build (OpenTitan: 22 s in all). Queries
-take 40 to 120 ms including Python start-up. `path` between distant signals in OpenTitan
+take 40 to 120 ms including Python start-up. The table was measured before version 0.2, which adds a name scan of every definition and
+of every `ifdef` region to the build: on Ibex the indexing step went from 0.23 s to 0.41 s
+(the whole build from about 0.4 s to 0.6 s) and the index grew by a tenth. OpenTitan has
+not been measured again. `cdc`, `check` and `fsm` take 0.2 to 0.4 s on all of Ibex;
+they walk every signal below the instance given, so name a block on a large design.
+`path` between distant signals in OpenTitan
 takes up to 5 s and gives up after 40 000 signals. Whole-design listings on OpenTitan:
 `regs --roots` 25 s (20 500 registers), `asserts` 22 s (62 000 assertions); one IP block
 takes about a second.
@@ -193,10 +265,26 @@ takes about a second.
 ## Limits
 
 - No incremental update: `build` rebuilds everything. Elaboration is global.
-- Only elaborated code is in the index: generate branches that are off, `if` branches under
-  a constant-false parameter, and modules outside the tops are not.
-- Uses of a parameter or typedef inside declarations (port widths, dimensions) are not
-  references in the index, because slang resolves them into types.
+- Only elaborated code has signals and data flow in the index: generate branches that are
+  off, `if` branches under a constant-false parameter, and modules outside the tops do
+  not. A generate branch that is off is known by name, condition and the instances it would
+  make (`whynot`), and names used in it are found by `refs`.
+- References to parameters, types, enum values and functions are matched by name from the
+  scope of the module, so a local of the same name inside a function or a block is counted
+  as a use of the outer one.
+- `cdc` knows clocks only by where they are generated. It does not know which clocks are
+  synchronous to each other, so a gated or divided clock is reported against its source,
+  and it recognises a synchronizer only as flops in a row (not a handshake, a gray-coded
+  pointer or a qualified data bus: those show up as `[logic]`).
+- `check` works on signals and bit ranges, not gates. `noreset` means "never assigned a
+  constant", which is also true of a data-path flop that needs no reset; `unread` leaves
+  out names containing `unused`.
+- `fsm` reads transitions as written: `state_d = cond ? A : B` is shown as an expression,
+  and a state encoded in several registers is not recognised as one machine.
+- `names` prints the usual conventions of synthesis tools; it has not seen the netlist.
+- `` `ifdef `` regions come from a lexical scan: whether a macro that some file defines is
+  in effect at a given line depends on compile order, and `whynot` says "may be skipped"
+  then.
 - Bit ranges: exact through selects, concatenations and port connections made of them. A
   port connected to any other expression widens to the whole signal and is marked
   `[widened]`. Inside a module an assignment connects the ranges it names, not single bits.

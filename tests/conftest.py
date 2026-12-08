@@ -66,6 +66,15 @@ def bound(tmp_path_factory) -> Scope:
     return scope
 
 
+@pytest.fixture(scope="session")
+def cdc(tmp_path_factory) -> Scope:
+    """Two clock domains with every kind of crossing, a state machine and one of each
+    finding of `check` (tests/fixtures/cdc)."""
+    scope = Scope(FIXTURES / "cdc", tmp_path_factory.mktemp("cdc") / "index.db")
+    scope.build_output = scope("build", "--self-check", "cdc_top.sv", "--top", "cdc_top")
+    return scope
+
+
 ZOO_FILES = ["zoo_pkg.sv", "zoo_if.sv", "zoo_leaf.sv", "zoo_top.sv", "zoo_tb.sv"]
 
 

@@ -26,8 +26,8 @@ from . import db
 from .core import Index, Inst, Node, QueryError, Sym, make_node
 from .trace import CHECKS, Edge, SearchLimit, Tracer
 
-__all__ = ["Assertion", "ConeItem", "Design", "Instance", "Module", "QueryError", "Register",
-           "SearchLimit", "Signal", "Step"]
+__all__ = ["Assertion", "ConeItem", "Crossing", "Design", "Finding", "Instance", "Module",
+           "QueryError", "Register", "SearchLimit", "Signal", "StateMachine", "Step"]
 
 ROLE_NAMES = {"r": "data", "c": "control", "k": "clock", "w": "write"}
 
@@ -283,33 +283,7 @@ class Signal:
         `assign a = b` wires until something else drives it (logic, a register, a black
         box, a top-level port) or it has more than one driver. For a clock or a reset this
         is the root of its tree inside the design."""
-        tr = self._d.tracer()
-        memo = self._d._sources
-        node = self._n
-        seen = {node.key}
-        chain = [node.key]
-        for _ in range(limit):
-            if node.key in memo:
-                node = memo[node.key]
-                break
-            # a bound monitor watches the net: it is not where the net comes from
-            edges = tr.drivers(node)
-            edges = [e for e in edges if not e.bound] or edges
-            if len(edges) != 1:
-                break
-            e = edges[0]
-            if e.kind not in ("port", "assign") or len(e.ends) != 1 or e.ends[0][0] != "r" \
-                    or e.unresolved:
-                break
-            nxt = e.ends[0][1]
-            if nxt.key in seen:
-                break
-            seen.add(nxt.key)
-            chain.append(nxt.key)
-            node = nxt
-        for key in chain:
-            memo[key] = node
-        return Signal(self._d, node)
+        return Signal(self._d, self._d.tracer().source(self._n, limit))
 
     def _cone(self, forward: bool, depth, through_regs, data_only, clocks, binds, limit):
         tr = self._d.tracer(binds)
@@ -517,6 +491,55 @@ class Assertion:
     disable: tuple[Signal, ...]
 
 
+@dataclass(frozen=True)
+class Crossing:
+    """A register whose input comes from a register of another clock domain (or, for a
+    reset crossing, from one with an asynchronous reset that it does not share).
+
+    kind: sync (straight from one register into two flops in a row), 1-flop (straight from
+    one register, no second flop found), logic (through combinational logic or as a
+    condition), reset (a reset domain crossing). A domain is named by the signal where its
+    clock or reset is generated; '-' is no asynchronous reset."""
+
+    signal: Signal
+    source: Signal
+    kind: str
+    src_domain: str
+    dst_domain: str
+    file: str
+    line: int | None
+
+
+@dataclass(frozen=True)
+class Finding:
+    """One result of Design.findings. category: loop, multidriven, undriven, floating,
+    noreset or unread. instances is how many instances share it; signals lists the other
+    members of a combinational loop."""
+
+    category: str
+    path: str
+    text: str
+    file: str
+    line: int | None
+    instances: int
+    signals: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class StateMachine:
+    """A state register and the transitions written for it. transitions are
+    (from, to, condition, file, line); from is '*' when the assignment is not under a case
+    item of the state. next is the next-state variable of a two-process machine."""
+
+    signal: Signal
+    next: Signal | None
+    states: tuple[str, ...]
+    reset: str | None
+    transitions: tuple[tuple, ...]
+    notes: tuple[str, ...]
+    instances: int
+
+
 class Design:
     """An opened index."""
 
@@ -524,7 +547,13 @@ class Design:
         # file names are reported relative to the directory the process is in right now
         self.ix = Index(db_path)
         self._tracers: dict[bool, Tracer] = {}
-        self._sources: dict[tuple, Node] = {}
+
+    @classmethod
+    def of(cls, ix: Index) -> Design:
+        """A Design over an index that is already open."""
+        d = cls.__new__(cls)
+        d.ix, d._tracers = ix, {}
+        return d
 
     @classmethod
     def open(cls, db_path: str | None = None) -> Design:
@@ -674,6 +703,54 @@ class Design:
                         out[key] = Register(Signal(self, whole), "flop" if seq else "latch",
                                             event, clocks, resets, self.ix.file(file_id), line)
         return list(out.values())
+
+    def _scope(self, root: Instance | str | None) -> list[Inst]:
+        from . import checks
+
+        if isinstance(root, Instance):
+            root = root.path
+        return checks.scope_insts(self.ix, root)[0]
+
+    def crossings(self, root: Instance | str | None = None, *, resets: bool = False,
+                  binds: bool = True) -> list[Crossing]:
+        """Clock domain crossings in an instance and below it (the whole design when root
+        is None); with resets, reset domain crossings instead."""
+        from . import checks
+
+        return [Crossing(Signal(self, c.dst), Signal(self, c.src), c.kind, c.src_domain,
+                         c.dst_domain, self.ix.file(c.file_id), c.line)
+                for c in checks.crossings(self.ix, self._scope(root), resets=resets,
+                                          binds=binds)]
+
+    def findings(self, root: Instance | str | None = None, only: list[str] | None = None,
+                 *, binds: bool = True) -> list[Finding]:
+        """Structural findings: combinational loops, variables with several drivers,
+        undriven and unread signals, floating inputs, flops without a reset value."""
+        from . import checks
+
+        return [Finding(f.category, f.path, f.text, self.ix.file(f.file_id), f.line, f.count,
+                        tuple(f.more))
+                for f in checks.findings(self.ix, self._scope(root),
+                                         set(only) if only else None, binds=binds)]
+
+    def state_machines(self, root: Instance | str | None = None) -> list[StateMachine]:
+        """State machines, one per elaboration (on its first instance below root)."""
+        from . import checks
+
+        first: dict[int, list] = {}
+        for i in self._scope(root):
+            if i.body_id is not None:
+                first.setdefault(i.body_id, [i, 0])[1] += 1
+        out = []
+        for body_id, (inst, n) in first.items():
+            for m in checks.fsms(self.ix, body_id):
+                out.append(StateMachine(
+                    Signal(self, make_node(inst, m.reg)),
+                    Signal(self, make_node(inst, m.next)) if m.next else None,
+                    tuple(s[0] for s in m.states), m.reset,
+                    tuple((t.src, t.dst, t.cond or None, self.ix.file(t.file_id), t.line)
+                          for t in m.transitions), tuple(m.notes), n))
+        return out
 
     def sql(self, statement: str, args: tuple = ()) -> list[tuple]:
         """Read-only SQL on the index (see `slang-scope schema`)."""

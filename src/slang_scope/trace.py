@@ -44,6 +44,7 @@ class Tracer:
         self._foreign: dict[str, bool] = {}
         self._flow_rows: dict[tuple, tuple] = {}
         self._in_bind: dict[int, bool] = {}
+        self._sources: dict[tuple, Node] = {}
 
     # ------------------------------------------------------------ foreign refs
 
@@ -385,6 +386,37 @@ class Tracer:
                 if edge.ends or port is None:
                     edges.append(edge)
         return edges
+
+    def source(self, node: Node, limit: int = 200) -> Node:
+        """Where a signal comes from: followed back through port connections and plain
+        `assign a = b` wires until something else drives it (logic, a register, a black
+        box, a top-level port) or it has more than one driver. For a clock or a reset this
+        is the root of its tree inside the design."""
+        memo = self._sources
+        seen = {node.key}
+        chain = [node.key]
+        for _ in range(limit):
+            if node.key in memo:
+                node = memo[node.key]
+                break
+            # a bound monitor watches the net: it is not where the net comes from
+            edges = self._drivers(node)
+            edges = [e for e in edges if not e.bound] or edges
+            if len(edges) != 1:
+                break
+            e = edges[0]
+            if e.kind not in ("port", "assign") or len(e.ends) != 1 or e.ends[0][0] != "r" \
+                    or e.unresolved:
+                break
+            nxt = e.ends[0][1]
+            if nxt.key in seen:
+                break
+            seen.add(nxt.key)
+            chain.append(nxt.key)
+            node = nxt
+        for key in chain:
+            memo[key] = node
+        return node
 
     def clocked_count(self, node: Node) -> int:
         return self.ix.one("SELECT count(*) FROM access WHERE sym_id=? AND role='k'",

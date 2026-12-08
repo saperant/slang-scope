@@ -7,7 +7,7 @@ from invariants import all_nodes, check_all
 
 from slang_scope.core import Index
 
-FIXTURE_NAMES = ["soc", "bound", "zoo"]
+FIXTURE_NAMES = ["soc", "bound", "zoo", "cdc"]
 
 
 @pytest.fixture(params=FIXTURE_NAMES)

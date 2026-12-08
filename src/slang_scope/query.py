@@ -11,7 +11,8 @@ from . import db
 from .core import Index, Inst, Node, QueryError, Sym, like
 from .trace import Edge, SearchLimit, Tracer
 
-ROLE_TEXT = {"r": "read", "w": "write", "c": "ctrl", "k": "clock", "p": "port", "x": "use"}
+ROLE_TEXT = {"r": "read", "w": "write", "c": "ctrl", "k": "clock", "p": "port", "x": "use",
+             "t": "type"}
 ARROW = {"r": "<-", "c": "<?", "k": "<@"}
 ARROW_FWD = {"r": "->", "c": "?>", "k": "@>"}
 
@@ -244,6 +245,8 @@ def define(ix: Index, out: Output, name: str) -> None:
 
 def refs(ix: Index, out: Output, name: str, role: str | None) -> None:
     seen: set = set()
+    typed: set = set()
+    lines: set = set()
     syms = lookup_syms(ix, name)
     groups = sym_groups(ix, syms)
     if len(groups) > 1 and "*" not in name:
@@ -263,6 +266,10 @@ def refs(ix: Index, out: Output, name: str, role: str | None) -> None:
             if (fid, line, col) in seen:
                 continue
             seen.add((fid, line, col))
+            typed.add((fid, line))
+            if (fid, line, r) in lines:
+                continue  # several uses on one line: the line is shown once
+            lines.add((fid, line, r))
             out.row(f"{ix.at(fid, line)}: {ROLE_TEXT.get(r, r):5} {ix.src(fid, line)}",
                     file=ix.file(fid), line=line, col=col, role=ROLE_TEXT.get(r, r))
     if not role:
@@ -275,8 +282,8 @@ def refs(ix: Index, out: Output, name: str, role: str | None) -> None:
             for r in ix.q("SELECT * FROM sym WHERE type LIKE ? AND kind IN ('net','var') "
                           "ORDER BY file_id, line", (f"%{qual}%",)):
                 u = Sym(*r)
-                if pat.search(u.type or "") and (u.file_id, u.line, 0) not in seen:
-                    seen.add((u.file_id, u.line, 0))
+                if pat.search(u.type or "") and (u.file_id, u.line) not in typed:
+                    typed.add((u.file_id, u.line))
                     out.row(f"{ix.at(u.file_id, u.line)}: type  {ix.src(u.file_id, u.line)}",
                             file=ix.file(u.file_id), line=u.line, role="type")
     op, val = like(name)
@@ -303,14 +310,13 @@ def refs(ix: Index, out: Output, name: str, role: str | None) -> None:
             out.row(f"{ix.at(fid, line)}: macro {ix.src(fid, line)}",
                     file=ix.file(fid), line=line, role="macro")
     if out.n_rows and any(s.kind not in ("net", "var") for s in syms):
-        out.note("note: only elaborated code is listed. Uses in generate branches that are "
-                 "off, in modules outside the tops and in files outside the build are missing: "
-                 "complete the list with a text search if you need every use")
+        out.note("note: uses in modules outside the tops and in files outside the build are "
+                 "missing: complete the list with a text search if you need every use")
     if not out.n_rows:
         if syms:
             raise QueryError(f"'{name}' is declared but the index holds no references to it "
-                             "(uses inside declarations, e.g. a parameter in a port width, "
-                             "are not tracked: fall back to a text search)")
+                             "(code that is not elaborated is not searched: a text search "
+                             "covers that)")
         raise QueryError(f"nothing named '{name}'" + ix.suggest(name))
 
 
@@ -840,8 +846,7 @@ def asserts(ix: Index, out: Output, root: str | None) -> None:
     """Assertions, assumptions and covers below an instance, with the signals they read."""
     from .api import Design, Instance
 
-    d = Design.__new__(Design)
-    d.ix, d._tracers, d._sources = ix, {}, {}
+    d = Design.of(ix)
     start = None
     if root:
         found = ix.find_insts(root)
@@ -870,8 +875,7 @@ def regs(ix: Index, out: Output, root: str | None, roots: bool,
     """Flops and latches below an instance, with their clock and asynchronous reset."""
     from .api import Design, Instance
 
-    d = Design.__new__(Design)
-    d.ix, d._tracers, d._sources = ix, {}, {}
+    d = Design.of(ix)
     start = None
     if root:
         found = ix.find_insts(root)
@@ -922,13 +926,148 @@ def regs(ix: Index, out: Output, root: str | None, roots: bool,
                 + (f", +{len(group) - 12} more" if len(group) > 12 else ""))
 
 
+def cdc(ix: Index, out: Output, root: str | None, resets: bool, unsynced: bool,
+        no_binds: bool = False) -> None:
+    """Registers fed from another clock domain (or, with resets, reset domain)."""
+    from . import checks
+
+    insts, note = checks.scope_insts(ix, root)
+    found = checks.crossings(ix, insts, resets=resets, binds=not no_binds)
+    pairs: dict[tuple, dict[str, int]] = {}
+    for c in found:
+        kinds = pairs.setdefault((c.src_domain, c.dst_domain), {})
+        kinds[c.kind] = kinds.get(c.kind, 0) + 1
+    order = {"logic": 0, "1-flop": 1, "sync": 2, "reset": 3}
+    found.sort(key=lambda c: (order[c.kind], c.src_domain, c.dst_domain, c.dst.path))
+    for c in found:
+        if unsynced and c.kind == "sync":
+            continue
+        dst, src = ix.label(c.dst), ix.label(c.src)
+        via = ""
+        if c.via is not None and c.via.signal not in (c.src.signal, c.dst.signal):
+            via = f" via {short(ix, c.via, c.dst)}"
+        what = "reset" if resets else "clock"
+        to = "(no asynchronous reset)" if c.dst_domain == "-" else c.dst_domain
+        out.row(f"{dst}  <- {src}{via}  [{c.kind}]  {what} {c.src_domain} -> {to}  "
+                f"({ix.at(c.file_id, c.line)})",
+                signal=dst, source=src, kind=c.kind, src_domain=c.src_domain,
+                dst_domain=c.dst_domain, file=ix.file(c.file_id), line=c.line,
+                module=c.dst.inst.def_name)
+    if not found:
+        out.note("(no reset domain crossing here: no register with an asynchronous reset "
+                 "feeds one that lacks that reset)" if resets
+                 else "(no clock domain crossing here: every register is fed from its own "
+                      "clock domain)")
+    else:
+        for (a, b), kinds in sorted(pairs.items()):
+            b = "(no asynchronous reset)" if b == "-" else b
+            total = sum(kinds.values())
+            parts = ", ".join(f"{n} {k}" for k, n in sorted(kinds.items(),
+                                                           key=lambda kv: order[kv[0]]))
+            out.note(f"{a} -> {b}: {total} register{'s' if total != 1 else ''}"
+                     + ("" if resets else f" ({parts})"))
+        if resets:
+            out.note("legend: the source register has an asynchronous reset that the "
+                     "destination does not have: when it fires, the destination may sample "
+                     "a changing value")
+        else:
+            out.note("legend: [sync] straight from one register into two flops in a row, "
+                     "[1-flop] straight from one register but no second flop found, "
+                     "[logic] through combinational logic or as a condition")
+            out.note("note: a domain is where a clock is generated: a gated or divided clock "
+                     "is its own domain here, and nothing is known about which clocks are "
+                     "synchronous to each other")
+    if note:
+        out.note(note)
+
+
+def check(ix: Index, out: Output, root: str | None, only: list[str] | None,
+          no_binds: bool = False) -> None:
+    """Structural findings below an instance."""
+    from . import checks
+
+    insts, note = checks.scope_insts(ix, root)
+    found = checks.findings(ix, insts, set(only) if only else None, binds=not no_binds)
+    counts: dict[str, int] = {}
+    total = {c: sum(1 for f in found if f.category == c) for c in checks.CATEGORIES}
+    per = 10 if not only and out.limit else 0  # a noisy category must not hide the others
+    for f in found:
+        counts[f.category] = counts.get(f.category, 0) + 1
+        if per and counts[f.category] > per:
+            if counts[f.category] == per + 1:
+                out.row(f"... +{total[f.category] - per} more {f.category} "
+                        f"(`check --only {f.category}` lists them)",
+                        category=f.category, more=total[f.category] - per)
+            continue
+        text = f"{ix.at(f.file_id, f.line)}: {f.category}: {f.path}: {f.text}"
+        if f.count > 1:
+            text += f"  (x{f.count} instances)"
+        if f.more:
+            text += "\n    also: " + " ".join(f.more[:8]) + (
+                f" +{len(f.more) - 8}" if len(f.more) > 8 else "")
+        out.row(text, category=f.category, signal=f.path, text=f.text,
+                file=ix.file(f.file_id), line=f.line, instances=f.count, signals=f.more)
+    looked = [c for c in checks.CATEGORIES if not only or c in only]
+    if not found:
+        out.note("(nothing found: " + ", ".join(looked) + ")")
+    else:
+        out.note("found: " + ", ".join(
+            f"{counts.get(c, 0)} {c}" for c in looked) + "  (--only CATEGORY to narrow)")
+    if note:
+        out.note(note)
+
+
+def fsm(ix: Index, out: Output, root: str | None) -> None:
+    """State machines below an instance: states, reset state, transitions."""
+    from . import checks
+
+    insts, note = checks.scope_insts(ix, root)
+    first: dict[int, list] = {}
+    for i in insts:
+        if i.body_id is not None:
+            first.setdefault(i.body_id, [i, 0])[1] += 1
+    for body_id, (inst, n) in first.items():
+        for m in checks.fsms(ix, body_id):
+            head = f"{inst.path}.{m.reg.rel}  fsm"
+            if m.states:
+                head += f", {len(m.states)} states ({m.type})"
+            if m.next is not None:
+                head += f", next state in {m.next.rel}"
+            if m.reset:
+                head += f", reset to {m.reset}"
+            lines = [f"{ix.at(m.reg.file_id, m.reg.line)}: {head}"
+                     + (f"  (x{n} instances)" if n > 1 else "")]
+            width = min(max((len(t.src) + len(t.dst) for t in m.transitions), default=0) + 4,
+                        44)
+            for t in m.transitions:
+                arrow = f"{t.src} -> {t.dst}"
+                lines.append(f"    {arrow:{width}}  " + (f"if {t.cond}  " if t.cond else "")
+                             + f"({ix.at(t.file_id, t.line)})")
+            lines += [f"    {text}" for text in m.notes]
+            out.row("\n".join(lines), signal=f"{inst.path}.{m.reg.rel}", module=inst.def_name,
+                    instances=n, type=m.type, states=[s[0] for s in m.states],
+                    next=m.next.rel if m.next else None, reset=m.reset, notes=m.notes,
+                    file=ix.file(m.reg.file_id), line=m.reg.line,
+                    transitions=[{"from": t.src, "to": t.dst, "if": t.cond or None,
+                                  "file": ix.file(t.file_id), "line": t.line}
+                                 for t in m.transitions])
+    if not out.n_rows:
+        out.note("(no state machine found here: looked for registers of an enum type, and "
+                 "for registers in a case over themselves with constant next states)")
+    else:
+        out.note("legend: A -> B a transition as written, with the conditions around the "
+                 "assignment; * from any state (not under a case item of the state); "
+                 "(default) the states that the default item of the case covers")
+    if note:
+        out.note(note)
+
+
 def graph(ix: Index, out: Output, root: str | None, fmt: str, clocks: bool, no_binds: bool,
           bits: bool) -> None:
     """Signal-flow edges of an instance subtree, for graph tools."""
     from .api import Design
 
-    d = Design.__new__(Design)
-    d.ix, d._tracers, d._sources = ix, {}, {}
+    d = Design.of(ix)
     if root and ix.inst_by_path(root) is None:
         raise QueryError(f"no instance at '{root}' (graph needs a full instance path)")
     kw = dict(clocks=clocks, binds=not no_binds, bits=bits)
