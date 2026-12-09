@@ -122,6 +122,23 @@ for m in d.state_machines():             # .signal .next .states .reset .transit
 g = d.graph("soc_top.u_bridge")          # networkx.MultiDiGraph (pip install slang-scope[graph])
 ```
 
+Every `if`, `case` and loop condition is also stored as a tree that a program can evaluate,
+for example against a simulation trace, to tell which branch ran (`ctx.expr`, a JSON column).
+Each node carries its width and signedness as slang elaborated them, with explicit
+conversions where operands are extended. Parameters and enum values are folded into
+constants. Signals are referenced in the `access` table's target encoding.
+`slang_scope.exprtree` documents the nodes and has a reference evaluator with SystemVerilog's
+4-state rules:
+
+```python
+import json
+from slang_scope.exprtree import evaluate, case_item
+
+tree = json.loads(expr)                  # SELECT expr FROM ctx WHERE id=?
+evaluate(tree, lambda ref: values[ref])  # Bits: .w .v .x .z, str() gives 0 1 x z
+case_item(case_tree, lambda ref: values[ref])  # the item a case takes, -1 the default
+```
+
 Graph nodes are hierarchical signal paths of the elaborated design
 (`soc_top.gen_chan[0].u_channel.u_fifo.wr_ptr_q`) with attributes `instance`, `module`,
 `kind`, `direction`, `width`, `file`, `line`, `register`; edges carry `role` (data / control
@@ -190,7 +207,8 @@ expressions). Tracing walks (instance, signal) pairs and crosses instance bounda
 through port connections, interface port bindings and hierarchical references.
 
 The conditions form a tree per process, and the tree keeps which branch a flow is in: the
-`else` of an `if`, the item of a `case` over an enum or over named constants. With the
+`else` of an `if`, the item of a `case` over an enum or over named constants, and the arm
+of any other `case`. With the
 right-hand side of each assignment that is a constant, that is all `fsm` needs. `cdc` and
 the loop search of `check` walk the same driver relation as `fanin`, once per signal
 (Tarjan's algorithm: a combinational loop is a strongly connected component, and every
@@ -222,7 +240,7 @@ search (`rg` exists), structural pattern rewriting, a daemon.
 
 ## Tested how
 
-- About 350 tests: a multi-file fixture design, a bind fixture, a two-clock fixture with
+- About 355 tests: a multi-file fixture design, a bind fixture, a two-clock fixture with
   one of every crossing and finding, a "zoo" with one of every
   construct (generate if / case / for, interface arrays, generic interface ports, instance
   arrays, unions, type parameters, tri-states, gates, UDPs, tasks, queues, programs,
@@ -233,6 +251,9 @@ search (`rg` exists), structural pattern rewriting, a daemon.
   337 signals, Ibex 1 932, CVA6 9 434 and OpenTitan 91 223 (with its bind files) all match;
   the AXI library has 4 differences out of 8 514, all in zero-width elaborations where a
   loop body never runs.
+- The condition trees are evaluated against slang's own constant evaluation: random 4-state
+  values for the signals, about 65 expressions that cover every operator, the sizing and
+  signedness rules, dynamic and part selects, packed structs and `inside`.
 - Whole-index invariants (`tests/invariants.py`, runs on any index): if B is a load of A
   then A is a driver of B and the reverse, every name the tool prints resolves back to the
   same bits, bit ranges stay inside their signals, the instance tree is consistent.

@@ -18,6 +18,7 @@ import pyslang
 from pyslang import ast
 
 from . import __version__, db
+from .exprtree import Builder
 
 SK, EK, STK = ast.SymbolKind, ast.ExpressionKind, ast.StatementKind
 YK = pyslang.syntax.SyntaxKind
@@ -65,6 +66,10 @@ LITERALS = tuple(getattr(EK, n) for n in ("IntegerLiteral", "UnbasedUnsizedInteg
                  if hasattr(EK, n))
 LOOPS = (STK.ForLoop, STK.RepeatLoop, STK.ForeachLoop, STK.WhileLoop, STK.DoWhileLoop,
          STK.ForeverLoop)
+
+
+def json_tree(obj) -> str | None:
+    return None if obj is None else json.dumps(obj, separators=(",", ":"))
 
 
 class BuildError(Exception):
@@ -889,9 +894,15 @@ class Indexer:
         self.note_refs(B, clk, "k")
         self.add_flow(B, pid, st.sourceRange.start, [], reads, dis, clk, ctx, kind)
 
+    def trees(self, B: Body) -> Builder:
+        """Evaluable trees of the expressions of body B (the ctx table's expr)."""
+        return Builder(self.ectx, lambda s: self.target(B, s), self.text)
+
     def cond(self, B: Body, pid: int, ctx: int | None, *exprs, kind: str | None = None,
-             text: str | None = None) -> int | None:
-        """Open a condition context below ctx for the signals these expressions read."""
+             text: str | None = None, expr=None) -> int | None:
+        """Open a condition context below ctx for the signals these expressions read.
+        expr: a function giving the level's evaluable tree, called only if the level is
+        opened."""
         items: list = []
         for e in exprs:
             if e is not None:
@@ -903,18 +914,25 @@ class Indexer:
         if not self.emit("ctrl", cid, None, B, items):
             self.next_id["ctx"] -= 1
             return ctx
-        self.rows["ctx"].append((cid, ctx, pid, B.id, kind, text))
+        tree = None
+        if expr is not None:
+            try:
+                tree = json_tree(expr())
+            except Exception as ex:
+                self.warn(f"condition tree: {ex!r}")
+        self.rows["ctx"].append((cid, ctx, pid, B.id, kind, text, tree))
         return cid
 
     def branch(self, B: Body, pid: int, ctx: int | None, parent: int | None, kind: str,
-               text: str | None = None) -> int | None:
+               text: str | None = None, item: int | None = None) -> int | None:
         """A level that only says which branch of ctx its flows are in. parent is the
         context the condition was opened in: when they are the same, the condition reads no
         signal and there is nothing to hang the branch on."""
         if ctx is None or ctx == parent:
             return ctx
         cid = self.new_id("ctx")
-        self.rows["ctx"].append((cid, ctx, pid, B.id, kind, text))
+        tree = None if item is None else json_tree({"item": item})
+        self.rows["ctx"].append((cid, ctx, pid, B.id, kind, text, tree))
         return cid
 
     def named_case(self, st) -> bool:
@@ -1014,7 +1032,8 @@ class Indexer:
                 if live is not None:
                     self.walk(B, pid, live, ctx, clocks, written)
                 return
-            c = self.cond(B, pid, ctx, *exprs, kind="if", text=self.texts(exprs, sep=" &&& "))
+            c = self.cond(B, pid, ctx, *exprs, kind="if", text=self.texts(exprs, sep=" &&& "),
+                          expr=lambda: self.trees(B).all_of(exprs))
             self.walk(B, pid, st.ifTrue, c, clocks, written)
             if st.ifFalse is not None:
                 self.walk(B, pid, st.ifFalse, self.branch(B, pid, c, ctx, "else"), clocks,
@@ -1023,25 +1042,29 @@ class Indexer:
             exprs = [st.expr]
             for item in st.items:
                 exprs.extend(item.expressions)
-            c = self.cond(B, pid, ctx, *exprs, kind="case", text=self.texts([st.expr]))
-            # which item a flow is under is kept for cases over named values (states), not
-            # for address decoders: those have one item per assignment
+            c = self.cond(B, pid, ctx, *exprs, kind="case", text=self.texts([st.expr]),
+                          expr=lambda: self.trees(B).case(st))
+            # A case over named values (states) has item levels; any other case (an address
+            # decoder) has arm levels, which the state machine extraction leaves alone.
             named = c != ctx and self.named_case(st)
-            for item in st.items:
-                ic = self.branch(B, pid, c, ctx, "item",
-                                 self.texts(item.expressions)) if named else c
+            for n, item in enumerate(st.items):
+                ic = self.branch(B, pid, c, ctx, "item" if named else "arm",
+                                 self.texts(item.expressions), item=n)
                 self.walk(B, pid, item.stmt, ic, clocks, written)
             if st.defaultCase is not None:
-                dc = self.branch(B, pid, c, ctx, "default") if named else c
+                dc = self.branch(B, pid, c, ctx, "default" if named else "arm_default")
                 self.walk(B, pid, st.defaultCase, dc, clocks, written)
         elif k in LOOPS:
             c = ctx
             if k == STK.ForLoop:
-                c = self.cond(B, pid, ctx, st.stopExpr, kind="loop")
+                c = self.cond(B, pid, ctx, st.stopExpr, kind="loop",
+                              expr=lambda: self.trees(B).tree(st.stopExpr))
             elif k in (STK.WhileLoop, STK.DoWhileLoop):
-                c = self.cond(B, pid, ctx, st.cond, kind="loop")
+                c = self.cond(B, pid, ctx, st.cond, kind="loop",
+                              expr=lambda: self.trees(B).tree(st.cond))
             elif k == STK.RepeatLoop:
-                c = self.cond(B, pid, ctx, st.count, kind="loop")
+                c = self.cond(B, pid, ctx, st.count, kind="loop",
+                              expr=lambda: self.trees(B).tree(st.count))
             self.walk(B, pid, st.body, c, clocks, written)
         elif k in (STK.ImmediateAssertion, STK.ConcurrentAssertion):
             self.on_assert(B, pid, st, ctx)
@@ -1774,7 +1797,7 @@ class Indexer:
     def flush(self) -> None:
         marks = {
             "sym": 13, "child": 9, "child_ifconn": 5, "proc": 8, "flow": 8, "access": 8,
-            "conn": 8, "conn_sym": 8, "ref": 5, "ctx": 6, "ctrl": 7, "field": 5, "type": 6,
+            "conn": 8, "conn_sym": 8, "ref": 5, "ctx": 7, "ctrl": 7, "field": 5, "type": 6,
             "gen": 9,
         }
         for table, n in marks.items():

@@ -162,7 +162,9 @@ def test_conditions_are_stored_once_per_context(design):
                         f"      case (sel)\n{arms}\n        default: ;\n      endcase\n"
                         "    end\n  end\nendmodule\n"})
     assert d.sql("SELECT count(*) FROM flow") == [["64"]]
-    assert d.sql("SELECT count(*) FROM ctx") == [["2"]]
+    # the if and the case hold the conditions; each item is one arm level that adds none
+    assert d.sql("SELECT kind, count(*) FROM ctx GROUP BY kind ORDER BY kind") == [
+        ["arm", "64"], ["arm_default", "1"], ["case", "1"], ["if", "1"]]
     assert d.sql("SELECT count(*) FROM ctrl") == [["2"]]
     out = d("drivers", "m.q[5]")
     assert out.count("always_ff") == 1 and "q[5] <= d;" in out

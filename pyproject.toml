@@ -1,6 +1,6 @@
 [project]
 name = "slang-scope"
-version = "0.2.0"
+version = "0.3.0"
 description = "Cscope-style indexed RTL exploration for AI agents, built on slang"
 readme = "README.md"
 requires-python = ">=3.11"

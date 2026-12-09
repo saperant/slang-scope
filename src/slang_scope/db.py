@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 DEFAULT_DB = os.path.join(".slang-scope", "index.db")
 
 SCHEMA = """
@@ -86,10 +86,16 @@ CREATE TABLE access(flow_id INTEGER, role TEXT, sym_id INTEGER, fkind TEXT, fa T
 -- ctx and of every ancestor ctx; ctrl holds the signals each level adds (same target
 -- encoding as access). kind / text say which branch a level is: if (text = the condition,
 -- holds the flows of the true branch), else (child of an if), case (text = the selector),
--- item (child of a case, text = the item expressions), default, loop. Only if / case /
--- loop levels have ctrl rows.
+-- item (child of a case over named values such as states, text = the item expressions),
+-- default, arm / arm_default (the same for any other case), loop. Only if / case / loop
+-- levels have ctrl rows.
+-- expr is the level's condition as a JSON tree that a program can evaluate given the
+-- signals' values (see exprtree.py): for if and loop the condition; for case
+-- {"op": "case", "mode": case|casez|casex|inside, "sel": tree, "items": [[tree, ...], ...],
+-- "default": bool}; for item and arm {"item": n}, the n-th item of the parent case (from
+-- 0); NULL for else, default and arm_default, which hold when their siblings do not.
 CREATE TABLE ctx(id INTEGER PRIMARY KEY, parent INTEGER, proc_id INTEGER, body_id INTEGER,
-                 kind TEXT, text TEXT);
+                 kind TEXT, text TEXT, expr TEXT);
 CREATE TABLE ctrl(ctx_id INTEGER, sym_id INTEGER, fkind TEXT, fa TEXT, fb TEXT,
                   lo INTEGER, hi INTEGER);
 
