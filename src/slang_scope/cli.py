@@ -33,6 +33,10 @@ def parser() -> argparse.ArgumentParser:
                         help="first rebuild the index, with the arguments it was built "
                              "with, if a source file changed since")
     sub = p.add_subparsers(dest="cmd", metavar="command")
+    sub.add_parser("batch", help="run many queries in one call, one per line from a file or "
+                                 "stdin (batch --help)", add_help=False)
+    sub.add_parser("completion", help="print a shell completion script: completion bash, "
+                                      "completion zsh", add_help=False)
 
     def add(name: str, help_: str, *args: tuple) -> argparse.ArgumentParser:
         sp = sub.add_parser(name, help=help_, parents=[common], description=help_)
@@ -217,11 +221,132 @@ def rebuild(db_arg: str | None, if_stale: bool, quiet: bool = False) -> int:
     return 0
 
 
+BATCH_HELP = """\
+usage: slang-scope batch [--db FILE] [--json] [--limit N] [FILE]
+
+Run many queries in one call: one command per line from FILE (default: standard input),
+written as on the command line without `slang-scope`, e.g.
+    drivers soc_top.sum_q
+    fanin soc_top.result_b_o --depth 3
+Blank lines and lines starting with # are skipped. --db, --json and --limit apply to every
+command that does not give its own. Each result is printed under a `## command` line; an
+error is printed there too, and the batch goes on. With --json the output is one JSON list
+of {"command", "exit", "result"} (or "error"). The exit status is the highest of all.
+"""
+
+
+def batch(argv: list[str]) -> int:
+    """Run several commands from a file or stdin; see BATCH_HELP."""
+    import contextlib
+    import io
+    import json
+    import shlex
+
+    common: list[str] = []
+    source = None
+    as_json = False
+    args = list(argv)
+    while args:
+        a = args.pop(0)
+        if a in ("-h", "--help"):
+            print(BATCH_HELP, end="")
+            return 0
+        if a in ("--db", "--limit") and args:
+            common += [a, args.pop(0)]
+        elif a == "--json":
+            as_json = True
+        elif a == "--rebuild-if-stale":
+            common.append(a)
+        elif source is None:
+            source = a
+        else:
+            print("slang-scope batch: give at most one file of commands", file=sys.stderr)
+            return 2
+    try:
+        if source in (None, "-"):
+            text = sys.stdin.read()
+        else:
+            with open(source, encoding="utf-8") as f:
+                text = f.read()
+    except OSError as ex:
+        print(f"slang-scope batch: cannot read {source}: {ex.strerror}", file=sys.stderr)
+        return 2
+    worst, docs, first = 0, [], True
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            words = shlex.split(line)
+        except ValueError as ex:
+            words, error = [], f"cannot read the line: {ex}"
+        else:
+            error = None
+        if words and words[0] == "slang-scope":
+            words = words[1:]
+        if words and words[0] in ("build", "batch", "completion"):
+            error = f"`{words[0]}` cannot run inside a batch"
+        code = 2
+        out, err = io.StringIO(), io.StringIO()
+        if words and not error:
+            mine = [w for w in common if w != "--rebuild-if-stale"]
+            given = {w for w in words if w.startswith("--")}
+            extra = []
+            for n in range(0, len(mine), 2):
+                if mine[n] not in given:
+                    extra += mine[n:n + 2]
+            if "--rebuild-if-stale" in common and first:
+                extra.append("--rebuild-if-stale")
+            if as_json and "--json" not in given:
+                extra.append("--json")
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    code = run(words + extra)
+                except SystemExit as ex:  # argparse
+                    code = ex.code if isinstance(ex.code, int) else 2
+            first = False
+        elif not error:
+            error = "empty command"
+        worst = max(worst, code)
+        if as_json:
+            doc: dict = {"command": line, "exit": code}
+            try:
+                doc["result"] = json.loads(out.getvalue())
+            except ValueError:
+                if out.getvalue().strip():
+                    doc["output"] = out.getvalue()
+            msg = error or err.getvalue().strip()
+            if msg and code and "result" not in doc:
+                doc["error"] = msg.removeprefix("slang-scope: ")
+            docs.append(doc)
+            continue
+        print(f"## {line}")
+        if out.getvalue():
+            print(out.getvalue(), end="" if out.getvalue().endswith("\n") else "\n")
+        if error:
+            print(f"slang-scope: {error}")
+        elif err.getvalue().strip():
+            print(err.getvalue().strip())
+    if as_json:
+        print(json.dumps(docs, indent=1))
+    return worst
+
+
 def run(argv: list[str]) -> int:
     p = parser()
     if not argv:
         p.print_help()
         return 2
+    if argv[0] == "batch":
+        return batch(argv[1:])
+    if argv[0] == "completion":
+        from . import complete
+
+        return complete.script(argv[1:])
+    if argv[0] == "__complete":
+        from . import complete
+
+        return complete.candidates(argv[1:])
     if argv[0] == "build":
         from . import index
 

@@ -76,14 +76,20 @@ If a name is ambiguous the tool lists the candidates instead of guessing.
 | Which assertions look at this block, and at which signals? | `asserts [INSTANCE]` |
 | Which registers are here, on which clock and reset? | `regs [INSTANCE] --roots` |
 | Which registers sample another clock domain, and is there a synchroniser? | `cdc [INSTANCE]` (`--unsynced`, `--resets` for reset domains) |
-| Loops, multiple drivers, undriven / unread signals, floating inputs, flops without reset | `check [INSTANCE]` (`--only loop`) |
+| Loops, multiple drivers, undriven / unread signals, floating inputs, flops without reset | `check [INSTANCE]` (`--only loop`; `--baseline FILE --fail` in CI) |
 | Which state machines are here, with which transitions? | `fsm [INSTANCE]` |
 | What is this register called in the netlist / SDC? Which RTL signal is this netlist name? | `names NAME` |
-| What did my change do to the design? | `diff OLD.db [INSTANCE]` |
+| What did my change do to the design? | `diff --against main [INSTANCE]` (or `diff OLD.db`) |
+| A state machine or the hierarchy as a picture | `fsm M --format mermaid`, `tree --format dot` |
 | The signal-flow graph of a block, for a script | `graph INSTANCE [--format json]` |
 | Anything else | `sql "SELECT ..."` with `schema` |
 
 Options on every query: `--limit N` (default 60 rows, 0 = all), `--json`, `--db FILE`.
+With `--json` an error is JSON too: `error`, plus `candidates` (an ambiguous name: pick one
+and ask again) or `suggestions` (close names for one that matched nothing).
+Several questions at once: `printf 'drivers top.a\nloads top.b\n' | slang-scope batch`
+prints each answer under a `## command` line (`batch --json`: one JSON list).
+For a person at a shell: `completion bash` prints a completion script.
 `fanin` / `fanout` take `--depth N` (default 6), `--through-regs`, `--data-only`.
 `drivers`, `loads`, `fanin`, `fanout`, `path`, `graph` take `--clocks` (clock and reset
 edges of clocked processes are left out by default). Those and `regs` take `--no-binds`:

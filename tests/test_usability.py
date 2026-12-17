@@ -154,3 +154,51 @@ def test_tree_and_fsm_as_diagrams(soc, cdc):
     st = cdc("fsm", "--format", "mermaid")
     assert st.startswith("stateDiagram-v2") and "[*] --> Idle" in st
     assert "Idle --> Send : en" in st and "Wait --> Idle\n" in st + "\n"
+
+
+def test_batch_runs_many_queries(soc, tmp_path):
+    cmds = tmp_path / "q.txt"
+    cmds.write_text("drivers soc_top.sum_q\n# a comment\n\nshow soc_top.u_brige\n"
+                    "tree --depth 1 --limit 2\nbuild x.sv\n")
+    code, out, _ = soc.run("batch", str(cmds))
+    assert code == 2  # the highest status: build is a usage error here
+    parts = out.split("## ")[1:]
+    assert [p.splitlines()[0] for p in parts] == [
+        "drivers soc_top.sum_q", "show soc_top.u_brige", "tree --depth 1 --limit 2",
+        "build x.sv"]
+    assert "rtl/soc_top.sv:43: always_ff" in parts[0]
+    assert "did you mean: soc_top.u_bridge" in parts[1]
+    assert "... +7 more" in parts[2]
+    assert "cannot run inside a batch" in parts[3]
+    cmds.write_text("def fifo\nshow nope\n")
+    code, out, _ = soc.run("batch", "--json", str(cmds))
+    doc = json.loads(out)
+    assert code == 1 and [d["exit"] for d in doc] == [0, 1]
+    assert doc[0]["result"]["results"][0]["name"] == "fifo"
+    assert doc[1]["result"]["error"] == "nothing named 'nope'"
+
+
+def test_completion(soc, capsys):
+    from slang_scope import cli
+
+    def complete(*words):
+        soc.run("status")  # nothing: only to be sure the index exists
+        old = os.getcwd()
+        os.chdir(soc.cwd)
+        try:
+            cli.run(["__complete", *words])
+        finally:
+            os.chdir(old)
+        return capsys.readouterr().out.splitlines()
+
+    db = str(soc.db)
+    assert complete("dri") == ["drivers "]
+    assert "--depth " in complete("fanin", "--d")
+    assert complete("drivers", "--db", db, "soc_top.u_bridge.s") == ["soc_top.u_bridge.seed_i "]
+    got = complete("drivers", "--db", db, "soc_top.u_b")
+    assert "soc_top.u_bridge" in got and "soc_top.u_bridge." in got
+    assert complete("at", "--db", db, "rtl/fi") == ["rtl/fifo.sv:"]
+    assert "soc_pkg " in complete("refs", "--db", db, "soc_p")
+    for shell in ("bash", "zsh"):
+        cli.run(["completion", shell])
+        assert "slang-scope __complete" in capsys.readouterr().out

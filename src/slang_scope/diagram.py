@@ -67,7 +67,7 @@ def fsm(machines: list[dict], fmt: str) -> str:
             for s in m["states"] or sorted({t["from"] for t in m["transitions"]}
                                            | {t["to"] for t in m["transitions"]}):
                 names[s] = f"m{m_n}_{len(names)}"
-                shape = ", peripheries=2" if s == m.get("reset") else ""
+                shape = ", peripheries=2" if s == _reset(m) else ""
                 lines.append(f"    {names[s]} [label={_q(s)}{shape}];")
             for t in m["transitions"]:
                 for src in _sources(t["from"], m):
@@ -80,14 +80,20 @@ def fsm(machines: list[dict], fmt: str) -> str:
     out = []
     for m in machines:
         lines = ["stateDiagram-v2", f"  %% {m['signal']}"]
-        if m.get("reset"):
-            lines.append(f"  [*] --> {_mstate(m['reset'])}")
+        if _reset(m):
+            lines.append(f"  [*] --> {_mstate(_reset(m))}")
         for t in m["transitions"]:
             for src in _sources(t["from"], m):
                 label = f" : {t['if']}" if t.get("if") else ""
                 lines.append(f"  {_mstate(src)} --> {_mstate(t['to'])}{label}")
         out.append("\n".join(lines))
     return "\n\n".join(out)
+
+
+def _reset(m: dict) -> str | None:
+    """The reset state's name: `reset` may carry a note, as in `Idle (if !rst_ni)`."""
+    got = re.match(r"[\w:$]+", m.get("reset") or "")
+    return got.group(0) if got else None
 
 
 def _sources(text: str, m: dict) -> list[str]:

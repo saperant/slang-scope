@@ -25,6 +25,12 @@ def commands() -> dict[str, str]:
         if name == "build":
             helps[name] = "--self-check --db"
             continue
+        if name == "batch":
+            helps[name] = cli.BATCH_HELP
+            continue
+        if name == "completion":
+            helps[name] = "bash zsh"
+            continue
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), pytest.raises(SystemExit):
             cli.run([name, "--help"])

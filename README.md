@@ -67,7 +67,7 @@ agents: which command answers which question, and how to read the output.
 | `def NAME` | where a module, signal, parameter, type, enum value, function or macro is defined |
 | `refs NAME` | every use, tagged read / write / ctrl / port / inst / type / macro; for a parameter also port widths, generate conditions and overrides (`--role w`) |
 | `insts MODULE` | instantiation sites with resolved parameters |
-| `tree [PATH]` | instance hierarchy, identical siblings folded, bound instances marked |
+| `tree [PATH]` | instance hierarchy, identical siblings folded, bound instances marked (`--format dot` / `mermaid`: a diagram) |
 | `binds [PATTERN]` | bind directives and the instances each one created |
 | `show PATH` | parameters and port connections of an instance, or a signal summary |
 | `outline NAME` | ports, signals, processes and children of a module; a package; a file |
@@ -76,20 +76,43 @@ agents: which command answers which question, and how to read the output.
 | `path A B` | shortest path, data and control steps told apart (`--data-only`, `--avoid SIGNAL`) |
 | `asserts [INSTANCE]` | assertions, assumptions and covers, with the signals they read |
 | `regs [INSTANCE]` | flops and latches with clock and asynchronous reset (`--roots`: where those are generated; `--no-binds`: without monitors) |
-| `cdc [INSTANCE]` | registers fed from another clock domain, each tagged sync / 1-flop / logic (`--unsynced`; `--resets`: reset domains) |
-| `check [INSTANCE]` | combinational loops, variables with several drivers, undriven and unread signals, floating inputs, flops without a reset value (`--only CATEGORY`) |
-| `fsm [INSTANCE]` | state machines: states, reset state, transitions with their conditions |
+| `cdc [INSTANCE]` | registers fed from another clock domain, each tagged sync / 1-flop / logic (`--unsynced`; `--resets`: reset domains; `--baseline`, `--fail` as for `check`) |
+| `check [INSTANCE]` | combinational loops, variables with several drivers, undriven and unread signals, floating inputs, flops without a reset value (`--only CATEGORY`; `--write-baseline FILE` / `--baseline FILE` to accept known findings, `--fail`: exit status 3 when anything is left, for CI) |
+| `fsm [INSTANCE]` | state machines: states, reset state, transitions with their conditions (`--format dot` / `mermaid`: state diagrams) |
 | `at FILE:LINE` | what a source line is in the elaborated design: module and instance count, process, signals written and read, the conditions around it, declarations, instantiations (`show FILE:LINE` too) |
 | `whynot NAME` | why an instance, block or module is not in the design: the generate branch that is off and the parameter behind it, a skipped `` `ifdef ``, a module outside the tops (also `file:line`) |
 | `names NAME` | what a signal is called after synthesis (SDC, flattened, Yosys), and back from a netlist or timing-report name to the RTL |
-| `diff OLD.db [INSTANCE]` | what changed since an older index: instances, parameters, ports, signals, drivers, connections |
+| `diff OLD.db [INSTANCE]` | what changed since an older index: instances, parameters, ports, signals, drivers, connections (`diff --against REF`: since a git revision) |
 | `graph [INSTANCE]` | signal-flow edges as text or networkx node-link JSON |
 | `macros`, `includes` | preprocessor |
 | `sql`, `schema` | everything else |
+| `batch [FILE]` | many queries in one call, one per line from a file or stdin (`--json`: one list) |
+| `completion bash` / `zsh` | shell completion of commands, options, instance paths, signals and files: `eval "$(slang-scope completion bash)"` |
 
 A signal can be narrowed the way the source writes it: `bus[7:0]`, `mem[3]`,
 `req_i[1].data`, `reg2hw.ctrl.en`. Bit ranges are followed through port connections, so a
 trace through one field of a struct port does not pick up the other fields.
+
+## In scripts, CI and the shell
+
+- `--json` gives records on every query. An error is then a JSON document on stdout too:
+  `{"error": ..., "candidates": [...]}` for an ambiguous name, `"suggestions"` for one that
+  matched nothing. A stale index adds `"stale": [files]`. `status --json` has the facts
+  under `"status"`.
+- `batch` runs many queries in one call, which saves an agent one tool call per query:
+  `printf 'drivers top.a\nfanin top.b\n' | slang-scope batch`.
+- `check` and `cdc` take `--fail` (exit status 3 when anything is found) and a baseline of
+  accepted findings: `check --write-baseline check.base` once, then
+  `check --baseline check.base --fail` in CI shows only new findings. A baseline line is
+  the finding's key (`unread top.u_x.spare_q`, `logic top.b.cnt_q <- top.a.data_q`) and may
+  use `*` and `?`.
+- A typo gets close names: `show soc_top.u_brige` answers `did you mean: soc_top.u_bridge`.
+- `tree` and `fsm` draw: `fsm channel --format mermaid` gives a state diagram to paste into
+  a review, `--format dot` one for Graphviz.
+- `eval "$(slang-scope completion bash)"` (or `zsh`) completes commands, options, instance
+  paths one level at a time, signals of an instance and the files of the build.
+- The index is stale when the contents of a source or command file changed: a `touch` or a
+  `git checkout` that leaves the contents as they were does not count.
 
 ## Python and graphs
 
@@ -174,14 +197,16 @@ would bring a dependency, so it is left for later.
 ## Reviewing a change
 
 `diff` compares two indexes, so a review can ask what a change did to the design instead of
-to the text:
+to the text. `--against` makes the older one from a git revision: it runs the build this
+index came from again in a temporary worktree of that revision, and keeps the result next to
+the index (`.slang-scope/base-<commit>-<build>.db`) for the next time:
 
 ```
-git worktree add /tmp/base main
-(cd /tmp/base && slang-scope build --db /tmp/base.db -f files.f --top soc_top)
 slang-scope build -f files.f --top soc_top
-slang-scope diff /tmp/base.db
+slang-scope diff --against main
 ```
+
+An index from anywhere else works too: `slang-scope diff /tmp/base.db`.
 
 ```
 ~param    soc_top.gen_chan[0].u_channel.u_fifo.Depth  2 -> 4  (and 3 more instances)
