@@ -506,6 +506,7 @@ class Index:
         got = [r[0] for r in rows]
         if not got:
             names = [r[0] for r in self.q("SELECT DISTINCT name FROM sym")]
+            names += [r[0] for r in self.q("SELECT DISTINCT name FROM def")]
             got = difflib.get_close_matches(tail, names, n=6, cutoff=0.7)
         return got
 

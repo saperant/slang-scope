@@ -35,6 +35,8 @@ def parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", metavar="command")
     sub.add_parser("batch", help="run many queries in one call, one per line from a file or "
                                  "stdin (batch --help)", add_help=False)
+    sub.add_parser("mcp", help="serve the commands as MCP tools on stdio, for agents "
+                               "(mcp --help)", add_help=False)
     sub.add_parser("completion", help="print a shell completion script: completion bash, "
                                       "completion zsh", add_help=False)
 
@@ -369,6 +371,10 @@ def run(argv: list[str]) -> int:
         return 2
     if argv[0] == "batch":
         return batch(argv[1:])
+    if argv[0] == "mcp":
+        from . import mcp
+
+        return mcp.serve(argv[1:])
     if argv[0] == "completion":
         from . import complete
 

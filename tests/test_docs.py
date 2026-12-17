@@ -31,6 +31,9 @@ def commands() -> dict[str, str]:
         if name == "completion":
             helps[name] = "bash zsh"
             continue
+        if name == "mcp":
+            helps[name] = "--db --cwd"
+            continue
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), pytest.raises(SystemExit):
             cli.run([name, "--help"])

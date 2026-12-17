@@ -92,7 +92,9 @@ With `--json` an error is JSON too: `error`, plus `candidates` (an ambiguous nam
 and ask again) or `suggestions` (close names for one that matched nothing).
 Several questions at once: `printf 'drivers top.a\nloads top.b\n' | slang-scope batch`
 prints each answer under a `## command` line (`batch --json`: one JSON list).
-For a person at a shell: `completion bash` prints a completion script.
+For a person at a shell: `completion bash` prints a completion script. An agent host can
+also run `slang-scope mcp` as an MCP server: its `slang_scope` tool takes the same
+command lines.
 `fanin` / `fanout` take `--depth N` (default 6), `--through-regs`, `--data-only`.
 `drivers`, `loads`, `fanin`, `fanout`, `path`, `graph` take `--clocks` (clock and reset
 edges of clocked processes are left out by default). Those and `regs` take `--no-binds`:

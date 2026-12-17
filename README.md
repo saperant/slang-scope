@@ -89,6 +89,7 @@ agents: which command answers which question, and how to read the output.
 | `graph [INSTANCE]` | signal-flow edges as text or networkx node-link JSON |
 | `macros`, `includes` | preprocessor |
 | `sql`, `schema` | everything else |
+| `mcp` | the same commands as MCP tools on stdio, for agents |
 | `batch [FILE]` | many queries in one call, one per line from a file or stdin (`--json`: one list) |
 | `completion bash` / `zsh` | shell completion of commands, options, instance paths, signals and files: `eval "$(slang-scope completion bash)"` |
 
@@ -97,6 +98,11 @@ A signal can be narrowed the way the source writes it: `bus[7:0]`, `mem[3]`,
 trace through one field of a struct port does not pick up the other fields.
 
 ## In scripts, CI and the shell
+
+- `slang-scope mcp` serves the commands as tools of a Model Context Protocol server on
+  stdio, in a process that stays warm: `claude mcp add slang-scope -- slang-scope mcp --cwd
+  /path/to/design`. The `slang_scope` tool takes a command line (`fanin top.x --depth 3`),
+  `slang_scope_batch` several; their description is a short guide to the commands.
 
 - `--json` gives records on every query. An error is then a JSON document on stdout too:
   `{"error": ..., "candidates": [...]}` for an ambiguous name, `"suggestions"` for one that
