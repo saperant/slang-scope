@@ -79,6 +79,9 @@ If a name is ambiguous the tool lists the candidates instead of guessing.
 | Loops, multiple drivers, undriven / unread signals, floating inputs, flops without reset | `check [INSTANCE]` (`--only loop`; `--baseline FILE --fail` in CI) |
 | Which state machines are here, with which transitions? | `fsm [INSTANCE]` |
 | What is this register called in the netlist / SDC? Which RTL signal is this netlist name? | `names NAME` |
+| I have a simulation dump: what was X at time T? | `wave sim.vcd` once, then `value X --at T` (or `value X` for every change) |
+| Why is X wrong at time T in the simulation? | `why X --at T` (`--depth 3`, `--all` for the branches that did not run) |
+| Which FSM states / transitions did the test reach? | `fsm --cover` |
 | What did my change do to the design? | `diff --against main [INSTANCE]` (or `diff OLD.db`) |
 | A state machine or the hierarchy as a picture | `fsm M --format mermaid`, `tree --format dot` |
 | The signal-flow graph of a block, for a script | `graph INSTANCE [--format json]` |
@@ -205,4 +208,6 @@ d.state_machines("soc_top.u_core")      # .signal .states .reset .transitions .n
 - `cdc`, `check` and `fsm` walk every signal below the instance given: name a block on a
   very large design. They read structure only: no clock relationships, no constraints, no
   false-path or waiver files.
-- Waveforms are not read: the index knows the structure, not the values.
+- Values come only from a dump (`wave`): `why` evaluates the conditions with the dump's
+  values, and a register's inputs as they were just before its clock edge. A procedural
+  `for` loop and a function call in a condition evaluate to unknown.

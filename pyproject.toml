@@ -11,12 +11,13 @@ dependencies = ["pyslang>=12.2"]
 
 [project.optional-dependencies]
 graph = ["networkx>=3"]
+wave = ["pywellen>=0.20"]
 
 [project.scripts]
 slang-scope = "slang_scope.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6", "networkx>=3"]
+dev = ["pytest>=8", "ruff>=0.6", "networkx>=3", "pywellen>=0.20"]
 
 [build-system]
 requires = ["hatchling"]

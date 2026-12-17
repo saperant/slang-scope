@@ -78,9 +78,12 @@ agents: which command answers which question, and how to read the output.
 | `regs [INSTANCE]` | flops and latches with clock and asynchronous reset (`--roots`: where those are generated; `--no-binds`: without monitors) |
 | `cdc [INSTANCE]` | registers fed from another clock domain, each tagged sync / 1-flop / logic (`--unsynced`; `--resets`: reset domains; `--baseline`, `--fail` as for `check`) |
 | `check [INSTANCE]` | combinational loops, variables with several drivers, undriven and unread signals, floating inputs, flops without a reset value (`--only CATEGORY`; `--write-baseline FILE` / `--baseline FILE` to accept known findings, `--fail`: exit status 3 when anything is left, for CI) |
-| `fsm [INSTANCE]` | state machines: states, reset state, transitions with their conditions (`--format dot` / `mermaid`: state diagrams) |
+| `fsm [INSTANCE]` | state machines: states, reset state, transitions with their conditions (`--format dot` / `mermaid`: state diagrams; `--cover`: the states and transitions a simulation went through) |
 | `at FILE:LINE` | what a source line is in the elaborated design: module and instance count, process, signals written and read, the conditions around it, declarations, instantiations (`show FILE:LINE` too) |
 | `whynot NAME` | why an instance, block or module is not in the design: the generate branch that is off and the parameter behind it, a skipped `` `ifdef ``, a module outside the tops (also `file:line`) |
+| `wave FILE` | attach a simulation dump (VCD built in; FST and GHW with `pip install slang-scope[wave]`) and map its scopes onto the design |
+| `value SIGNAL` | a signal's changes in the dump (`--from`, `--to`), or its value `--at TIME`; signals the dump lacks (unpacked arrays) are derived from their drivers |
+| `why SIGNAL --at TIME` | why a signal has its value: the assignment that ran, each condition around it with the values it saw, a register's clock edge, and the same for the inputs (`--depth`, `--all`) |
 | `names NAME` | what a signal is called after synthesis (SDC, flattened, Yosys), and back from a netlist or timing-report name to the RTL |
 | `diff OLD.db [INSTANCE]` | what changed since an older index: instances, parameters, ports, signals, drivers, connections (`diff --against REF`: since a git revision) |
 | `graph [INSTANCE]` | signal-flow edges as text or networkx node-link JSON |
@@ -190,9 +193,47 @@ What a Verdi NPI script usually asks for, and where it is here:
 | state machines | `Design.state_machines()`, `fsm` |
 | name of a signal in the netlist | `names` |
 
-Not covered: anything that needs simulation results (waveform values, active drivers at a
-time) and coverage data. Reading a VCD / FST next to the index is a possible addition; it
-would bring a dependency, so it is left for later.
+Not covered: coverage databases (UCDB and the like). Simulation results are read from a
+VCD or FST dump: see "Waveforms" below.
+
+## Waveforms
+
+A dump from any simulator answers questions that need values. `wave` attaches it once and
+finds the scope of each top by the names in it (`tb.dut`, Verilator's `TOP.top`); `--scope
+TOP=SCOPE` says it when the guess is wrong.
+
+```
+$ slang-scope wave sim.vcd
+waveform sim.vcd (vcd, timescale 1ns, 30 variables, ends at 122)
+  wave_top is tb.dut
+
+$ slang-scope why wave_top.done_o --at 80
+wave_top.done_o = 1 at 80
+    assign
+    wave_top.sv:54: assign done_o = (state_q == Done);
+    wave_top.state_q = Done (2'h3) at 80
+        always_ff @(posedge clk_i or negedge rst_ni), set by the posedge clk_i at 75
+        wave_top.sv:17: else state_q <= state_d;
+            if not (!rst_ni): yes  (rst_ni = 1)
+        wave_top.state_d = Done (2'h3) just before 75
+            always_comb
+            wave_top.sv:25: Run: if (cnt[0] == 4'd3) state_d = Done;
+                case (state_q) is Run: yes  (state_q = Run (2'h2))
+                if (cnt[0] == 4'd3): yes  (cnt[0] = 4'h3)
+
+$ slang-scope fsm --cover
+wave_top.sv:10: wave_top.state_q  4/4 states, 4/4 transitions
+    Idle         entered x2, first at 5
+    ...
+```
+
+`why` evaluates the stored condition trees with the dump's values: for a combinational
+signal at the time asked, for a register just before the clock edge that set its current
+value (the asynchronous reset as it was at the edge). Of several assignments in one process
+the last that ran wins, as in simulation; `--all` shows the others and the condition that
+stopped each. A signal the dump does not have, such as an unpacked array that Icarus does
+not write, is put together from what drives each element when that is a plain connection.
+Enum values are shown by name.
 
 ## Reviewing a change
 

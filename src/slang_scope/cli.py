@@ -52,6 +52,13 @@ def parser() -> argparse.ArgumentParser:
     clocks = (("--clocks",), dict(action="store_true", help="also follow clock / event uses"))
     no_binds = (("--no-binds",), dict(action="store_true",
                                       help="leave out instances created by bind directives"))
+    wave_opts = [
+        (("--wave",), dict(metavar="FILE", help="the waveform (default: the one `wave FILE` "
+                                                "attached, or $SLANG_SCOPE_WAVE)")),
+        (("--scope",), dict(action="append", metavar="TOP=SCOPE",
+                            help="the dump's scope of a top, e.g. soc_top=tb.dut (found by "
+                                 "itself otherwise)")),
+    ]
     gate = [
         (("--baseline",), dict(metavar="FILE", help="leave out the findings listed in FILE "
                                                     "(keys as --write-baseline writes them)")),
@@ -133,7 +140,30 @@ def parser() -> argparse.ArgumentParser:
     add("fsm", "state machines below an instance: states, reset state and transitions",
         (("root",), dict(nargs="?", help="instance path or module (default: whole design)")),
         (("--format",), dict(choices=["text", "dot", "mermaid"], default="text",
-                             help="dot (Graphviz) or mermaid: a state diagram per machine")))
+                             help="dot (Graphviz) or mermaid: a state diagram per machine")),
+        (("--cover",), dict(action="store_true",
+                            help="with a waveform: the states and transitions the run went "
+                                 "through, and those it never did")),
+        *wave_opts)
+    add("wave", "attach a waveform (VCD; FST and GHW with pywellen) and show how its scopes "
+                "map onto the design",
+        (("file",), dict(nargs="?", help="the dump; without it, show the attached one")),
+        wave_opts[1])
+    add("value", "a signal's value at a time from the waveform, or all its changes",
+        name,
+        (("--at",), dict(metavar="TIME", help="one time (40, or 40ns with a timescale)")),
+        (("--from",), dict(dest="start", metavar="TIME", help="changes from this time")),
+        (("--to",), dict(dest="stop", metavar="TIME", help="changes up to this time")),
+        *wave_opts)
+    add("why", "why a signal has its value at a time: the assignment that ran, the "
+               "conditions it ran under and the values of its inputs, back through the logic",
+        name,
+        (("--at",), dict(metavar="TIME", help="the time (default: the end of the dump)")),
+        (("--depth",), dict(type=int, default=2, help="levels of inputs to explain "
+                                                      "(default 2)")),
+        (("--all",), dict(action="store_true", dest="show_all",
+                          help="also the assignments that did not run, and why not")),
+        *wave_opts)
     add("at", "what the elaborated design has at a source line: module and instances, "
               "process, signals written and read, conditions, declarations",
         (("location",), dict(help="FILE:LINE, e.g. rtl/fifo.sv:26")))
@@ -423,7 +453,21 @@ def run(argv: list[str]) -> int:
         elif c == "check":
             query.check(ix, out, a.root, a.only, a.no_binds, a.baseline, a.write_baseline)
         elif c == "fsm":
-            query.fsm(ix, out, a.root, a.format)
+            if a.cover:
+                from . import why
+
+                why.fsm_coverage(ix, out, a.root, a.wave, a.scope)
+            else:
+                query.fsm(ix, out, a.root, a.format)
+        elif c in ("wave", "value", "why"):
+            from . import why
+
+            if c == "wave":
+                why.wave_cmd(ix, out, a.file, a.scope)
+            elif c == "value":
+                why.value_cmd(ix, out, a.name, a.at, a.start, a.stop, a.wave, a.scope)
+            else:
+                why.why_cmd(ix, out, a.name, a.at, a.depth, a.show_all, a.wave, a.scope)
         elif c == "at":
             explain.at(ix, out, a.location)
         elif c == "show" and explain.split_location(a.name):

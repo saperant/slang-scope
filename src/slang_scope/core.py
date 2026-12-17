@@ -104,6 +104,7 @@ def like(pattern: str) -> tuple[str, str]:
 class Index:
     def __init__(self, path: str | None = None):
         self.con: sqlite3.Connection = db.open_ro(path)
+        self.db_path = path
         self.cwd = os.getcwd()
         self._files: dict[int, str] = {}
         self._lines: dict[int, list[str]] = {}
