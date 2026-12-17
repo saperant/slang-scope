@@ -42,6 +42,12 @@ def test_value_over_time_and_at_a_time(w):
     assert "wave_top.cnt = 8'h33 at 70  (derived from its drivers)" in w(
         "value", "wave_top.cnt", "--at", "70")
     assert "wave_top.cnt[1] = 4'h3 at 70" in w("value", "wave_top.cnt[1]", "--at", "70")
+    # when a value holds
+    out = w("value", "state_q", "--eq", "Idle")
+    assert "           5 .. 25  (20)" in out and "          85 .. " in out
+    assert "== Idle (2'h0): 2 intervals" in out
+    assert "1 interval" in w("value", "wave_top.done_o", "--eq", "1")
+    assert "names: Done, Idle, Load, Run" in w.fails("value", "state_q", "--eq", "Busy")
 
 
 def test_why_follows_the_branch_that_ran(w):

@@ -156,6 +156,8 @@ def parser() -> argparse.ArgumentParser:
         (("--at",), dict(metavar="TIME", help="one time (40, or 40ns with a timescale)")),
         (("--from",), dict(dest="start", metavar="TIME", help="changes from this time")),
         (("--to",), dict(dest="stop", metavar="TIME", help="changes up to this time")),
+        (("--eq",), dict(metavar="VALUE", help="only when it equals VALUE (a state or enum "
+                                               "name, 12, 0x1f, 8'h1f): the intervals")),
         *wave_opts)
     add("why", "why a signal has its value at a time: the assignment that ran, the "
                "conditions it ran under and the values of its inputs, back through the logic",
@@ -471,7 +473,7 @@ def run(argv: list[str]) -> int:
             if c == "wave":
                 why.wave_cmd(ix, out, a.file, a.scope)
             elif c == "value":
-                why.value_cmd(ix, out, a.name, a.at, a.start, a.stop, a.wave, a.scope)
+                why.value_cmd(ix, out, a.name, a.at, a.start, a.stop, a.wave, a.scope, a.eq)
             else:
                 why.why_cmd(ix, out, a.name, a.at, a.depth, a.show_all, a.wave, a.scope)
         elif c == "at":

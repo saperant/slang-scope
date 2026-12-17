@@ -327,8 +327,29 @@ def times_of(s: Session, at: str | None) -> int:
     return s.wave.parse_time(at)
 
 
+def wanted(s: Session, node: Node, text: str):
+    """The value `--eq` names: a state or enum name, a number (12, 0x1f, 8'h1f) or bits."""
+    from .wave import literal
+
+    names = {n: v for v, n in s.enum_names(node.sym).items()} if node.lo is None else {}
+    if text in names:
+        return names[text]
+    t = text.strip().lower()
+    if t.startswith("0x"):
+        return int(t[2:], 16)
+    v = literal(t)
+    if v is not None:
+        return v
+    if set(t) <= set("01xz?") and t:
+        return t
+    raise QueryError(f"cannot read the value '{text}'"
+                     + (f" (names: {', '.join(sorted(names))})" if names else
+                        " (a number such as 12, 0x1f or 8'h1f, or bits)"))
+
+
 def value_cmd(ix: Index, out, spec: str, at: str | None, start: str | None,
-              stop: str | None, wave_file: str | None, scopes: list[str] | None) -> None:
+              stop: str | None, wave_file: str | None, scopes: list[str] | None,
+              eq: str | None = None) -> None:
     s = Session(ix, wave_file, scopes)
     nodes, _ = ix.find_signals(spec)
     if not nodes:
@@ -358,6 +379,36 @@ def value_cmd(ix: Index, out, spec: str, at: str | None, start: str | None,
         raise QueryError(f"{ix.label(node)} is not in the dump (scope {path}); "
                          "`value --at T` derives it from its drivers")
     out.head(f"{ix.label(node)}  ({path} in {s.wave.path})")
+    if eq is not None:
+        target = wanted(s, node, eq)
+        width = (node.hi - node.lo + 1) if node.lo is not None else (node.sym.width or 1)
+        want = Bits.parse(target, width) if isinstance(target, str) else Bits(width, target)
+        since = None
+        count = 0
+
+        def emit(a, b):
+            nonlocal count
+            if (lo is not None and b is not None and b <= lo) or (hi is not None and a > hi):
+                return
+            count += 1
+            out.row(f"  {a:>10} .. {'' if b is None else b}"
+                    + ("  (to the end)" if b is None else f"  ({b - a})"),
+                    start=a, end=b)
+
+        for tm, val in zip(*h, strict=False):
+            b = Bits.parse(val, node.sym.width or 1)
+            if node.lo is not None:
+                b = b.slice(node.lo, width)
+            if b == want and since is None:
+                since = tm
+            elif b != want and since is not None:
+                emit(since, tm)
+                since = None
+        if since is not None:
+            emit(since, None)
+        out.note(f"{ix.label(node)} == {eq} ({fmt_bits(want)}): {count} interval"
+                 f"{'s' if count != 1 else ''}")
+        return
     prev = None
     pending = None  # the value in effect when the window opens
     for tm, val in zip(*h, strict=False):

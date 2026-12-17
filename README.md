@@ -82,7 +82,7 @@ agents: which command answers which question, and how to read the output.
 | `at FILE:LINE` | what a source line is in the elaborated design: module and instance count, process, signals written and read, the conditions around it, declarations, instantiations (`show FILE:LINE` too) |
 | `whynot NAME` | why an instance, block or module is not in the design: the generate branch that is off and the parameter behind it, a skipped `` `ifdef ``, a module outside the tops (also `file:line`) |
 | `wave FILE` | attach a simulation dump (VCD built in; FST and GHW with `pip install slang-scope[wave]`) and map its scopes onto the design |
-| `value SIGNAL` | a signal's changes in the dump (`--from`, `--to`), or its value `--at TIME`; signals the dump lacks (unpacked arrays) are derived from their drivers |
+| `value SIGNAL` | a signal's changes in the dump (`--from`, `--to`), the intervals it `--eq` a value (`--eq Done`, `--eq 0x1f`), or its value `--at TIME`; signals the dump lacks (unpacked arrays) are derived from their drivers |
 | `why SIGNAL --at TIME` | why a signal has its value: the assignment that ran, each condition around it with the values it saw, a register's clock edge, and the same for the inputs (`--depth`, `--all`) |
 | `names NAME` | what a signal is called after synthesis (SDC, flattened, Yosys), and back from a netlist or timing-report name to the RTL |
 | `diff OLD.db [INSTANCE]` | what changed since an older index: instances, parameters, ports, signals, drivers, connections (`diff --against REF`: since a git revision) |
