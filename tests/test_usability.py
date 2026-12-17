@@ -82,3 +82,28 @@ def test_at_tells_what_a_line_is(soc):
     assert doc["module"] == "fifo" and doc["instances"] == 4
     assert doc["results"][1]["writes"] == [".mem"]
     assert "not FILE:LINE" in soc.fails("at", "fifo")
+
+
+def test_check_and_cdc_baseline_and_fail(cdc, tmp_path):
+    base = tmp_path / "check.base"
+    code, out, _ = cdc.run("check", "--fail", "--write-baseline", str(base))
+    assert code == 3 and "wrote" in out
+    keys = [ln for ln in base.read_text().splitlines() if not ln.startswith("#")]
+    assert keys and all(" " in k for k in keys)
+    code, out, _ = cdc.run("check", "--fail", "--baseline", str(base))
+    assert code == 0 and "(nothing found" in out and f"{len(keys)} findings left out" in out
+    # a wildcard line accepts a whole category; what it does not cover still fails
+    base.write_text("unread *\n# a comment\nloop top.gone\n")
+    code, out, _ = cdc.run("check", "--fail", "--baseline", str(base))
+    assert code == 3 and "unread:" not in out
+    assert "1 line matches nothing any more, e.g. loop top.gone" in out
+
+    cbase = tmp_path / "cdc.base"
+    code, out, _ = cdc.run("cdc", "--fail", "--write-baseline", str(cbase))
+    assert code == 3
+    assert any(" <- " in ln for ln in cbase.read_text().splitlines())
+    code, out, _ = cdc.run("cdc", "--fail", "--baseline", str(cbase))
+    assert code == 0 and "no clock domain crossing" in out
+    doc = json.loads(cdc("cdc", "--json"))
+    assert all(" <- " in r["key"] for r in doc["results"])
+    assert "cannot read the baseline" in cdc.fails("check", "--baseline", str(tmp_path / "no"))

@@ -27,6 +27,7 @@ class Output:
         self.notes: list[str] = []
         self.raw: str | None = None  # a complete document to print as it is
         self.extra: dict = {}  # more top-level keys of the JSON document
+        self.findings = 0  # what check / cdc found, for --fail
 
     def head(self, text: str) -> None:
         self.items.append(("head", text, None))
@@ -955,13 +956,78 @@ def regs(ix: Index, out: Output, root: str | None, roots: bool,
                 + (f", +{len(group) - 12} more" if len(group) > 12 else ""))
 
 
+class Baseline:
+    """Accepted findings, one per line as `check` / `cdc` print their keys: `unread
+    top.u_x.spare_q`, `logic top.b.cnt_q <- top.a.data_q`. * and ? are wildcards, # starts a
+    comment. A finding whose key matches a line is left out."""
+
+    def __init__(self, path: str | None):
+        import fnmatch
+
+        self.path, self.lines, self.used = path, [], set()
+        self._match = fnmatch.fnmatchcase
+        if path:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    for raw in f:
+                        text = " ".join(raw.split("#", 1)[0].split())
+                        if text:
+                            self.lines.append(text)
+            except OSError as ex:
+                raise QueryError(f"cannot read the baseline {path}: {ex.strerror}") from ex
+        self.waived = 0
+
+    def accepts(self, key: str) -> bool:
+        for n, pattern in enumerate(self.lines):
+            if pattern == key or self._match(key, pattern):
+                self.used.add(n)
+                self.waived += 1
+                return True
+        return False
+
+    def report(self, out: Output) -> None:
+        if not self.path:
+            return
+        out.note(f"baseline {self.path}: {self.waived} finding"
+                 f"{'s' if self.waived != 1 else ''} left out")
+        unused = [self.lines[n] for n in range(len(self.lines)) if n not in self.used]
+        if unused:
+            out.note(f"baseline: {len(unused)} "
+                     + ("line matches" if len(unused) == 1 else "lines match")
+                     + f" nothing any more, e.g. {unused[0]}")
+        out.extra["waived"] = self.waived
+
+
+def write_baseline(path: str, keys: list[str], what: str) -> None:
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"# slang-scope {what} baseline: findings accepted as they are.\n"
+                f"# One key per line; * and ? are wildcards; # starts a comment.\n")
+        for k in sorted(set(keys)):
+            f.write(k + "\n")
+
+
+def cdc_key(ix: Index, c) -> str:
+    return f"{c.kind} {ix.label(c.dst)} <- {ix.label(c.src)}"
+
+
 def cdc(ix: Index, out: Output, root: str | None, resets: bool, unsynced: bool,
-        no_binds: bool = False) -> None:
+        no_binds: bool = False, baseline: str | None = None,
+        write_to: str | None = None) -> None:
     """Registers fed from another clock domain (or, with resets, reset domain)."""
     from . import checks
 
     insts, note = checks.scope_insts(ix, root)
     found = checks.crossings(ix, insts, resets=resets, binds=not no_binds)
+    if unsynced:
+        found = [c for c in found if c.kind != "sync"]
+    if write_to:
+        write_baseline(write_to, [cdc_key(ix, c) for c in found], "cdc")
+        out.note(f"wrote {len(found)} crossings to {write_to}")
+    base = Baseline(baseline)
+    found = [c for c in found if not base.accepts(cdc_key(ix, c))]
+    out.findings = len(found)
     pairs: dict[tuple, dict[str, int]] = {}
     for c in found:
         kinds = pairs.setdefault((c.src_domain, c.dst_domain), {})
@@ -969,8 +1035,6 @@ def cdc(ix: Index, out: Output, root: str | None, resets: bool, unsynced: bool,
     order = {"logic": 0, "1-flop": 1, "sync": 2, "reset": 3}
     found.sort(key=lambda c: (order[c.kind], c.src_domain, c.dst_domain, c.dst.path))
     for c in found:
-        if unsynced and c.kind == "sync":
-            continue
         dst, src = ix.label(c.dst), ix.label(c.src)
         via = ""
         if c.via is not None and c.via.signal not in (c.src.signal, c.dst.signal):
@@ -981,7 +1045,7 @@ def cdc(ix: Index, out: Output, root: str | None, resets: bool, unsynced: bool,
                 f"({ix.at(c.file_id, c.line)})",
                 signal=dst, source=src, kind=c.kind, src_domain=c.src_domain,
                 dst_domain=c.dst_domain, file=ix.file(c.file_id), line=c.line,
-                module=c.dst.inst.def_name)
+                module=c.dst.inst.def_name, key=cdc_key(ix, c))
     if not found:
         out.note("(no reset domain crossing here: no register with an asynchronous reset "
                  "feeds one that lacks that reset)" if resets
@@ -1011,12 +1075,19 @@ def cdc(ix: Index, out: Output, root: str | None, resets: bool, unsynced: bool,
 
 
 def check(ix: Index, out: Output, root: str | None, only: list[str] | None,
-          no_binds: bool = False) -> None:
+          no_binds: bool = False, baseline: str | None = None,
+          write_to: str | None = None) -> None:
     """Structural findings below an instance."""
     from . import checks
 
     insts, note = checks.scope_insts(ix, root)
     found = checks.findings(ix, insts, set(only) if only else None, binds=not no_binds)
+    if write_to:
+        write_baseline(write_to, [f"{f.category} {f.path}" for f in found], "check")
+        out.note(f"wrote {len(found)} findings to {write_to}")
+    base = Baseline(baseline)
+    found = [f for f in found if not base.accepts(f"{f.category} {f.path}")]
+    out.findings = len(found)
     counts: dict[str, int] = {}
     total = {c: sum(1 for f in found if f.category == c) for c in checks.CATEGORIES}
     per = 10 if not only and out.limit else 0  # a noisy category must not hide the others
@@ -1035,13 +1106,15 @@ def check(ix: Index, out: Output, root: str | None, only: list[str] | None,
             text += "\n    also: " + " ".join(f.more[:8]) + (
                 f" +{len(f.more) - 8}" if len(f.more) > 8 else "")
         out.row(text, category=f.category, signal=f.path, text=f.text,
-                file=ix.file(f.file_id), line=f.line, instances=f.count, signals=f.more)
+                file=ix.file(f.file_id), line=f.line, instances=f.count, signals=f.more,
+                key=f"{f.category} {f.path}")
     looked = [c for c in checks.CATEGORIES if not only or c in only]
     if not found:
         out.note("(nothing found: " + ", ".join(looked) + ")")
     else:
         out.note("found: " + ", ".join(
             f"{counts.get(c, 0)} {c}" for c in looked) + "  (--only CATEGORY to narrow)")
+    base.report(out)
     if note:
         out.note(note)
 

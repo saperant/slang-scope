@@ -48,6 +48,14 @@ def parser() -> argparse.ArgumentParser:
     clocks = (("--clocks",), dict(action="store_true", help="also follow clock / event uses"))
     no_binds = (("--no-binds",), dict(action="store_true",
                                       help="leave out instances created by bind directives"))
+    gate = [
+        (("--baseline",), dict(metavar="FILE", help="leave out the findings listed in FILE "
+                                                    "(keys as --write-baseline writes them)")),
+        (("--write-baseline",), dict(metavar="FILE", help="write every finding's key to FILE, "
+                                                          "to accept them as they are")),
+        (("--fail",), dict(action="store_true", help="exit with status 3 when anything is "
+                                                     "found (after the baseline), for CI")),
+    ]
     add("rebuild", "build the index again with the arguments it was built with",
         (("--if-stale",), dict(action="store_true",
                                help="only if a source or command file changed since")))
@@ -106,7 +114,7 @@ def parser() -> argparse.ArgumentParser:
                                   "whose asynchronous reset they do not share")),
         (("--unsynced",), dict(action="store_true",
                                help="leave out crossings that look like a synchronizer")),
-        no_binds)
+        no_binds, *gate)
     add("check", "structural findings: combinational loops, multiple drivers, undriven and "
                  "unread signals, floating inputs, flops without a reset value",
         (("root",), dict(nargs="?", help="instance path or module (default: whole design)")),
@@ -115,7 +123,7 @@ def parser() -> argparse.ArgumentParser:
                                     "unread"],
                            help="loop, multidriven, undriven, floating, noreset or unread "
                                 "(repeatable)")),
-        no_binds)
+        no_binds, *gate)
     add("fsm", "state machines below an instance: states, reset state and transitions",
         (("root",), dict(nargs="?", help="instance path or module (default: whole design)")))
     add("at", "what the elaborated design has at a source line: module and instances, "
@@ -274,9 +282,10 @@ def run(argv: list[str]) -> int:
         elif c == "regs":
             query.regs(ix, out, a.root, a.roots, a.no_binds)
         elif c == "cdc":
-            query.cdc(ix, out, a.root, a.resets, a.unsynced, a.no_binds)
+            query.cdc(ix, out, a.root, a.resets, a.unsynced, a.no_binds, a.baseline,
+                      a.write_baseline)
         elif c == "check":
-            query.check(ix, out, a.root, a.only, a.no_binds)
+            query.check(ix, out, a.root, a.only, a.no_binds, a.baseline, a.write_baseline)
         elif c == "fsm":
             query.fsm(ix, out, a.root)
         elif c == "at":
@@ -324,6 +333,8 @@ def run(argv: list[str]) -> int:
     text = out.render()
     if text:
         print(text)
+    if getattr(a, "fail", False) and out.findings:
+        return 3
     return 0
 
 
