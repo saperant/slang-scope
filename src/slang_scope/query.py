@@ -405,7 +405,15 @@ def subtree_size(ix: Index, body_id: int | None, memo: dict) -> int:
 INDEXED = re.compile(r"^(.*)\[(\d+)\]$")
 
 
-def tree(ix: Index, out: Output, path: str | None, depth: int) -> None:
+def tree(ix: Index, out: Output, path: str | None, depth: int, fmt: str = "text") -> None:
+    _tree(ix, out, path, depth)
+    if fmt != "text":
+        from . import diagram
+
+        out.raw = diagram.tree([d for kind, _, d in out.items if kind == "row"], fmt)
+
+
+def _tree(ix: Index, out: Output, path: str | None, depth: int) -> None:
     if path:
         roots = ix.find_insts(path)
         if not roots:
@@ -434,7 +442,8 @@ def tree(ix: Index, out: Output, path: str | None, depth: int) -> None:
         if cut:
             text += f"  (+{below} below)"
         out.row(text, path=inst.path, module=inst.def_name, depth=level, count=mult,
-                below=below, bind=bind)
+                below=below, bind=bind, label=label, params=params,
+                black_box=inst.body_id is None, cut=bool(cut))
         if cut or out.full:
             return
         kids = [Inst(*r) for r in ix.q("SELECT * FROM inst WHERE parent=? ORDER BY id",
@@ -1119,8 +1128,16 @@ def check(ix: Index, out: Output, root: str | None, only: list[str] | None,
         out.note(note)
 
 
-def fsm(ix: Index, out: Output, root: str | None) -> None:
+def fsm(ix: Index, out: Output, root: str | None, fmt: str = "text") -> None:
     """State machines below an instance: states, reset state, transitions."""
+    _fsm(ix, out, root)
+    if fmt != "text" and out.n_rows:
+        from . import diagram
+
+        out.raw = diagram.fsm([d for kind, _, d in out.items if kind == "row"], fmt)
+
+
+def _fsm(ix: Index, out: Output, root: str | None) -> None:
     from . import checks
 
     insts, note = checks.scope_insts(ix, root, every_match=True)

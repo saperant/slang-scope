@@ -139,3 +139,18 @@ def test_diff_against_a_git_revision(design, tmp_path):
     assert len(listed.splitlines()) == 1
     assert "is not a git revision" in d.fails("diff", "--against", "no-such-branch")
     assert "needs the older index" in d.fails("diff")
+
+
+def test_tree_and_fsm_as_diagrams(soc, cdc):
+    dot = soc("tree", "--format", "dot")
+    assert dot.startswith("digraph tree {") and dot.rstrip().endswith("}")
+    assert '[label="u_fifo\\nfifo\\nWidth=8 Depth=2"]' in dot
+    assert '(black box)"' in dot and "style=dashed" in dot
+    mer = soc("tree", "--format", "mermaid")
+    assert mer.startswith("flowchart LR") and '["gen_chan[0..3].u_channel<br/>channel x4"]' in mer
+    assert mer.count("-->") == mer.count('"]') - 1  # one edge per node but the top
+    fsm = soc("fsm", "--format", "dot")
+    assert 'label="StIdle", peripheries=2' in fsm and '-> m0_1 [label="req_i.valid"]' in fsm
+    st = cdc("fsm", "--format", "mermaid")
+    assert st.startswith("stateDiagram-v2") and "[*] --> Idle" in st
+    assert "Idle --> Send : en" in st and "Wait --> Idle\n" in st + "\n"

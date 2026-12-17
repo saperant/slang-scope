@@ -74,7 +74,9 @@ def parser() -> argparse.ArgumentParser:
     add("insts", "where a module is instantiated, with resolved parameters", name)
     add("tree", "instance hierarchy",
         (("path",), dict(nargs="?")),
-        (("--depth",), dict(type=int, default=3, help="levels to show (default 3)")))
+        (("--depth",), dict(type=int, default=3, help="levels to show (default 3)")),
+        (("--format",), dict(choices=["text", "dot", "mermaid"], default="text",
+                             help="dot (Graphviz) or mermaid: a diagram of the same rows")))
     add("binds", "bind directives and the instances they created",
         (("pattern",), dict(nargs="?", help="module bound, bind target, name of the bound "
                                             "instance, or a full instance path (what is "
@@ -125,7 +127,9 @@ def parser() -> argparse.ArgumentParser:
                                 "(repeatable)")),
         no_binds, *gate)
     add("fsm", "state machines below an instance: states, reset state and transitions",
-        (("root",), dict(nargs="?", help="instance path or module (default: whole design)")))
+        (("root",), dict(nargs="?", help="instance path or module (default: whole design)")),
+        (("--format",), dict(choices=["text", "dot", "mermaid"], default="text",
+                             help="dot (Graphviz) or mermaid: a state diagram per machine")))
     add("at", "what the elaborated design has at a source line: module and instances, "
               "process, signals written and read, conditions, declarations",
         (("location",), dict(help="FILE:LINE, e.g. rtl/fifo.sv:26")))
@@ -247,6 +251,8 @@ def run(argv: list[str]) -> int:
 
     a = p.parse_args(argv)
     out = query.Output(a.limit, a.json)
+    if getattr(a, "format", None) in ("dot", "mermaid") and a.limit == 60:
+        out.limit = 0  # a diagram with rows cut out is misleading: all unless --limit is given
     try:
         c = a.cmd
         if c == "rebuild" or a.rebuild_if_stale:
@@ -267,7 +273,7 @@ def run(argv: list[str]) -> int:
         elif c == "insts":
             query.insts(ix, out, a.name)
         elif c == "tree":
-            query.tree(ix, out, a.path, a.depth)
+            query.tree(ix, out, a.path, a.depth, a.format)
         elif c == "binds":
             query.binds(ix, out, a.pattern)
         elif c == "show" and not explain.split_location(a.name):
@@ -292,7 +298,7 @@ def run(argv: list[str]) -> int:
         elif c == "check":
             query.check(ix, out, a.root, a.only, a.no_binds, a.baseline, a.write_baseline)
         elif c == "fsm":
-            query.fsm(ix, out, a.root)
+            query.fsm(ix, out, a.root, a.format)
         elif c == "at":
             explain.at(ix, out, a.location)
         elif c == "show" and explain.split_location(a.name):
