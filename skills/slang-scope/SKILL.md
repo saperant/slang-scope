@@ -60,6 +60,7 @@ If a name is ambiguous the tool lists the candidates instead of guessing.
 | Where is a macro defined and used? Who includes a file? | `macros NAME`, `includes FILE` |
 | Where is X defined? (module, signal, parameter, type, enum value, function, macro) | `def X` |
 | Where is X used? | `refs X` (`--role w` writes only, `--role t` uses as a type) |
+| I am reading a source line: what is it in the design? | `at file.sv:LINE` |
 | Why is this instance / block / module / line not in the design? | `whynot NAME` or `whynot file.sv:LINE` |
 | Where is module M instantiated, with which parameters? | `insts M` |
 | What is inside module M? | `outline M` (also a package or a file) |

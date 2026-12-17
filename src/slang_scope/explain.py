@@ -153,7 +153,8 @@ def whynot(ix: Index, out, name: str) -> None:
             emit_gen(gen_rows(ix, "g.file_id=? AND g.line<=? AND g.end_line>=?",
                               (fid, line, line)))
         if not out.n_rows:
-            out.note(f"({name} is not inside an `ifdef region or a generate block)")
+            out.note(f"({name} is not inside an `ifdef region or a generate block; "
+                     f"`slang-scope at {name}` shows what is elaborated there)")
         return
 
     # an instance that exists: the generate blocks around it say why
@@ -392,3 +393,163 @@ def names(ix: Index, out, name: str) -> None:
         out.note("note: these are the usual conventions, not read from a netlist: tools "
                  "differ in how they rename (ungrouping, uniquifying, retiming, constant "
                  "propagation), and a combinational signal often does not survive at all")
+
+
+# -------------------------------------------------------------------------- at
+
+
+def files_matching(ix: Index, text: str) -> list[int]:
+    """Ids of the build's files that a path as the user wrote it names."""
+    return [fid for fid, path in ix.q("SELECT id, path FROM file")
+            if path.endswith(text) or ix.file(fid) == text
+            or os.path.abspath(text) == path]
+
+
+def split_location(text: str) -> tuple[str, int] | None:
+    """('rtl/fifo.sv', 26) for 'rtl/fifo.sv:26', None for anything else."""
+    m = re.fullmatch(r"(.+\.[A-Za-z]+):(\d+)", text.strip())
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def target_text(ix: Index, sym_id, fkind, fa, fb, lo, hi) -> str:
+    """A signal that an access or ctrl row names, relative to its body: .name[bits]."""
+    if sym_id is not None:
+        s = ix.sym(sym_id)
+        bits = "" if lo is None else ix.describe(s.type_id, lo, hi, s.width)
+        return "." + s.rel + bits
+    if fkind == "port":
+        return "." + fa + ("." + fb if fb else "")
+    return fa or "?"
+
+
+def conditions(ix: Index, ctx_id: int | None) -> list[str]:
+    """The conditions around a flow, outermost first: if (a), !(b), case (s): A."""
+    chain = []
+    while ctx_id is not None:
+        row = ix.one("SELECT parent, kind, text FROM ctx WHERE id=?", (ctx_id,))
+        if row is None:
+            break
+        parent, kind, text = row
+        up = ix.one("SELECT kind, text FROM ctx WHERE id=?", (parent,)) if parent else None
+        if kind == "if":
+            chain.append(f"if ({text})")
+        elif kind == "else":
+            chain.append(f"else of if ({up[1]})" if up else "else")
+            parent = ix.one("SELECT parent FROM ctx WHERE id=?", (parent,))[0] if up else None
+        elif kind in ("item", "arm"):
+            chain.append(f"case ({up[1]}): {text}" if up else f"case item {text}")
+            parent = ix.one("SELECT parent FROM ctx WHERE id=?", (parent,))[0] if up else None
+        elif kind in ("default", "arm_default"):
+            chain.append(f"case ({up[1]}): default" if up else "default")
+            parent = ix.one("SELECT parent FROM ctx WHERE id=?", (parent,))[0] if up else None
+        elif kind == "loop":
+            chain.append(f"loop ({text})" if text else "loop")
+        ctx_id = parent
+    return chain[::-1]
+
+
+def at(ix: Index, out, location: str) -> None:
+    """What the elaborated design has at a source line: the module and how many instances
+    elaborate it, the process, the signals the line writes and reads, declarations and
+    instantiations on it, and, when nothing there is elaborated, why not."""
+    loc = split_location(location)
+    if loc is None:
+        raise QueryError(f"'{location}' is not FILE:LINE (for example rtl/fifo.sv:26)")
+    name, line = loc
+    fids = files_matching(ix, name)
+    if not fids:
+        raise QueryError(f"no file of the build matches '{name}'")
+    for fid in fids:
+        here = f"{ix.at(fid, line)}: {ix.src(fid, line, 100)}"
+        out.head(here)
+        defs = ix.q("SELECT name, kind, line, end_line FROM def WHERE file_id=? AND line<=? "
+                    "AND end_line>=? ORDER BY line DESC", (fid, line, line))
+        bodies = []
+        if defs:
+            d_name, d_kind, first, last = defs[0]
+            bodies = [r[0] for r in ix.q("SELECT id FROM body WHERE def_name=?", (d_name,))]
+            n_inst = ix.one("SELECT count(*) FROM inst WHERE def_name=?", (d_name,))[0]
+            eg = ix.one("SELECT path FROM inst WHERE def_name=? ORDER BY depth, path LIMIT 1",
+                        (d_name,))
+            text = f"  in {d_kind} {d_name} (lines {first}-{last})"
+            if eg:
+                text += (f", {n_inst} instance{'s' if n_inst != 1 else ''}"
+                         f" in {len(bodies)} elaboration{'s' if len(bodies) != 1 else ''}"
+                         f", e.g. {eg[0]}")
+            out.head(text)
+            if not eg and d_kind != "package":
+                whynot(ix, out, d_name)  # says why the module is not in the design
+            out.extra["module"] = d_name
+            out.extra["instances"] = n_inst
+            out.extra["example"] = eg[0] if eg else None
+        seen: set = set()
+        marks = ",".join("?" * len(bodies))
+        if bodies:
+            # the process around the line
+            for kind, clock, p_first, p_last in ix.q(
+                    f"SELECT DISTINCT kind, clock, line, end_line FROM proc WHERE file_id=? "
+                    f"AND line<=? AND end_line>=? AND body_id IN ({marks}) ORDER BY line",
+                    (fid, line, line, *bodies)):
+                text = f"  {kind}" + (f" @({clock})" if clock else "") + \
+                    f"  (lines {p_first}-{p_last})"
+                if text not in seen:
+                    seen.add(text)
+                    out.row(text, kind="process", process=kind, clock=clock, first=p_first,
+                            last=p_last)
+            # what the line assigns
+            for flow_id, f_kind, ctx_id, value in ix.q(
+                    f"SELECT f.id, p.kind, f.ctx_id, f.value FROM flow f JOIN proc p "
+                    f"ON p.id=f.proc_id WHERE f.file_id=? AND f.line=? AND f.body_id IN "
+                    f"({marks}) ORDER BY f.id", (fid, line, *bodies)):
+                ends: dict[str, list[str]] = {"w": [], "r": [], "c": []}
+                for r, sym_id, fkind, fa, fb, lo, hi in ix.q(
+                        "SELECT role, sym_id, fkind, fa, fb, lo, hi FROM access "
+                        "WHERE flow_id=?", (flow_id,)):
+                    if r in ends:
+                        t = target_text(ix, sym_id, fkind, fa, fb, lo, hi)
+                        if t not in ends[r]:
+                            ends[r].append(t)
+                conds = conditions(ix, ctx_id)
+                parts = []
+                if ends["w"]:
+                    parts.append("writes " + " ".join(ends["w"]))
+                if ends["r"]:
+                    parts.append("reads " + " ".join(ends["r"]))
+                elif value is not None:
+                    parts.append(f"value {value}")
+                if ends["c"]:
+                    parts.append("index " + " ".join(ends["c"]))
+                text = "  " + ("; ".join(parts) or f"{f_kind}: reads nothing")
+                if conds:
+                    text += "\n    under " + ", ".join(conds)
+                if text in seen:
+                    continue
+                seen.add(text)
+                out.row(text, kind="assignment", writes=ends["w"], reads=ends["r"],
+                        index=ends["c"], value=value, conditions=conds)
+            # declarations and instantiations on the line
+            for rel, s_kind, s_dir, s_type in ix.q(
+                    f"SELECT DISTINCT rel, kind, dir, type FROM sym WHERE file_id=? AND line=? "
+                    f"AND body_id IN ({marks}) ORDER BY rel", (fid, line, *bodies)):
+                what = f"{s_dir} port" if s_dir else s_kind
+                text = f"  declares .{rel}  {what} {s_type or ''}".rstrip()
+                if text not in seen:
+                    seen.add(text)
+                    out.row(text, kind="declaration", name=rel, sym_kind=s_kind, dir=s_dir,
+                            type=s_type)
+            for rel, def_name, bind in ix.q(
+                    f"SELECT DISTINCT rel, def_name, bind FROM child WHERE file_id=? AND line=? "
+                    f"AND body_id IN ({marks}) ORDER BY rel", (fid, line, *bodies)):
+                text = f"  instantiates {rel} ({def_name})" + (" by bind" if bind else "")
+                if text not in seen:
+                    seen.add(text)
+                    out.row(text, kind="instance", name=rel, module=def_name, bind=bind)
+        if not out.n_rows:
+            before = out.n_rows
+            whynot(ix, out, f"{ix.file(fid)}:{line}")
+            if out.n_rows == before:
+                out.notes = [n for n in out.notes if "is not inside" not in n]
+                out.note("(nothing elaborated on this line: a comment, a blank line, or a "
+                         "statement that holds no assignment, such as `begin` or `end`)")
+            else:
+                out.notes = [n for n in out.notes if "is not inside" not in n]

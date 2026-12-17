@@ -118,6 +118,9 @@ def parser() -> argparse.ArgumentParser:
         no_binds)
     add("fsm", "state machines below an instance: states, reset state and transitions",
         (("root",), dict(nargs="?", help="instance path or module (default: whole design)")))
+    add("at", "what the elaborated design has at a source line: module and instances, "
+              "process, signals written and read, conditions, declarations",
+        (("location",), dict(help="FILE:LINE, e.g. rtl/fifo.sv:26")))
     add("whynot", "why something is not in the elaborated design: a generate branch that "
                   "is off, a skipped `ifdef region, a module outside the tops",
         (("name",), dict(help="an instance, generate block or module name, a path, or "
@@ -254,7 +257,7 @@ def run(argv: list[str]) -> int:
             query.tree(ix, out, a.path, a.depth)
         elif c == "binds":
             query.binds(ix, out, a.pattern)
-        elif c == "show":
+        elif c == "show" and not explain.split_location(a.name):
             query.show(ix, out, a.name)
         elif c == "outline":
             query.outline(ix, out, a.name)
@@ -276,6 +279,10 @@ def run(argv: list[str]) -> int:
             query.check(ix, out, a.root, a.only, a.no_binds)
         elif c == "fsm":
             query.fsm(ix, out, a.root)
+        elif c == "at":
+            explain.at(ix, out, a.location)
+        elif c == "show" and explain.split_location(a.name):
+            explain.at(ix, out, a.name)
         elif c == "whynot":
             explain.whynot(ix, out, a.name)
         elif c == "names":

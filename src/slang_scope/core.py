@@ -444,6 +444,9 @@ class Index:
         """Resolve to exactly one node or explain why not."""
         nodes, _ = self.find_signals(spec)
         if not nodes:
+            if re.fullmatch(r".+\.[A-Za-z]+:\d+", spec.strip()):
+                raise QueryError(f"'{spec}' is a source line, not a signal: `slang-scope at "
+                                 f"{spec}` lists the signals it writes and reads")
             raise self.not_found(f"no signal matches '{spec}'", spec)
         distinct = {(n.sym.body_id, n.sym.rel) for n in nodes}
         if len(distinct) > 1:

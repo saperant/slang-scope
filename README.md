@@ -79,6 +79,7 @@ agents: which command answers which question, and how to read the output.
 | `cdc [INSTANCE]` | registers fed from another clock domain, each tagged sync / 1-flop / logic (`--unsynced`; `--resets`: reset domains) |
 | `check [INSTANCE]` | combinational loops, variables with several drivers, undriven and unread signals, floating inputs, flops without a reset value (`--only CATEGORY`) |
 | `fsm [INSTANCE]` | state machines: states, reset state, transitions with their conditions |
+| `at FILE:LINE` | what a source line is in the elaborated design: module and instance count, process, signals written and read, the conditions around it, declarations, instantiations (`show FILE:LINE` too) |
 | `whynot NAME` | why an instance, block or module is not in the design: the generate branch that is off and the parameter behind it, a skipped `` `ifdef ``, a module outside the tops (also `file:line`) |
 | `names NAME` | what a signal is called after synthesis (SDC, flattened, Yosys), and back from a netlist or timing-report name to the RTL |
 | `diff OLD.db [INSTANCE]` | what changed since an older index: instances, parameters, ports, signals, drivers, connections |

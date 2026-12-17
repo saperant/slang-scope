@@ -61,3 +61,24 @@ def test_a_touched_file_with_the_same_contents_is_not_stale(design, tmp_path):
     assert "STALE" in d("status")
     code, out, _ = d.run("def", "--json", "m")
     assert code == 0 and json.loads(out)["stale"]
+
+
+def test_at_tells_what_a_line_is(soc):
+    out = soc("at", "rtl/fifo.sv:26")
+    assert out.startswith("rtl/fifo.sv:26: mem[wr_ptr_q] <= data_i;")
+    assert "in module fifo (lines 1-36), 4 instances in 1 elaboration" in out
+    assert "always_ff @(posedge clk_i or negedge rst_ni)" in out
+    assert "writes .mem; reads .data_i; index .wr_ptr_q" in out
+    assert "under else of if (!rst_ni), if (push_i)" in out
+    assert "writes .state_d; value StIdle\n    under case (state_q): default" in soc(
+        "at", "channel.sv:23")
+    assert "instantiates u_consumer_b (consumer)" in soc("at", "rtl/soc_top.sv:38")
+    assert "declares .mem  var logic[7:0]$[0:1]" in soc("at", "rtl/fifo.sv:15")
+    assert "nothing under the tops (soc_top) instantiates it" in soc("at", "rtl/unused.sv:2")
+    # show takes a line too, and a trace command points at `at`
+    assert soc("show", "rtl/fifo.sv:26") == out
+    assert "slang-scope at rtl/fifo.sv:26" in soc.fails("drivers", "rtl/fifo.sv:26")
+    doc = json.loads(soc("at", "--json", "rtl/fifo.sv:26"))
+    assert doc["module"] == "fifo" and doc["instances"] == 4
+    assert doc["results"][1]["writes"] == [".mem"]
+    assert "not FILE:LINE" in soc.fails("at", "fifo")
