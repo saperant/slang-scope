@@ -293,3 +293,16 @@ def is_stale(path: str) -> bool:
         return True
     finally:
         con.close()
+
+
+def is_stale_version(path: str) -> bool:
+    """Whether an index was written by another schema version (or is no index)."""
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            ver = con.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return True
+    return ver is None or ver[0] != SCHEMA_VERSION

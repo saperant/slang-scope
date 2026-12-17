@@ -107,3 +107,35 @@ def test_check_and_cdc_baseline_and_fail(cdc, tmp_path):
     doc = json.loads(cdc("cdc", "--json"))
     assert all(" <- " in r["key"] for r in doc["results"])
     assert "cannot read the baseline" in cdc.fails("check", "--baseline", str(tmp_path / "no"))
+
+
+def test_diff_against_a_git_revision(design, tmp_path):
+    import subprocess
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *args],
+                       cwd=tmp_path, check=True, capture_output=True)
+
+    leaf = "module leaf #(parameter int W = 2)(input logic [W-1:0] a, output logic [W-1:0] y);\n" \
+           "  assign y = a;\nendmodule\n"
+    top = "module top(input logic [{w}:0] a, output logic [{w}:0] y);\n" \
+          "  leaf #(.W({n})) u_leaf (.a, .y);\nendmodule\n"
+    d = design({"leaf.sv": leaf, "top.sv": top.format(w=1, n=2), "files.f": "leaf.sv\ntop.sv\n"},
+               "-f", "files.f", "--top", "top")
+    git("init", "-q")
+    git("add", "leaf.sv", "top.sv", "files.f")
+    git("commit", "-qm", "base")
+    assert "give the older index or --against" in d.fails("diff", "--against", "HEAD", "a", "b")
+    (tmp_path / "top.sv").write_text(top.format(w=3, n=4))
+    d("rebuild")
+    out = d("diff", "--against", "HEAD")
+    assert out.startswith("from HEAD (")
+    assert "~param    top.u_leaf.W  2 -> 4" in out
+    # the base index is kept for the next time, and the worktree is gone
+    assert len(list(tmp_path.glob("base-*.db"))) == 1
+    assert d("diff", "--against", "HEAD") == out
+    listed = subprocess.run(["git", "worktree", "list"], cwd=tmp_path, capture_output=True,
+                            text=True).stdout
+    assert len(listed.splitlines()) == 1
+    assert "is not a git revision" in d.fails("diff", "--against", "no-such-branch")
+    assert "needs the older index" in d.fails("diff")

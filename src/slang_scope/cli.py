@@ -137,8 +137,13 @@ def parser() -> argparse.ArgumentParser:
                  "netlist, Yosys), or the RTL object behind such a name", name)
     add("diff", "what changed since an older index of the design: instances, parameters, "
                 "ports, signals, drivers, connections",
-        (("old",), dict(help="the older index file (build it with `build --db FILE`)")),
-        (("root",), dict(nargs="?", help="only this instance and what is below it")))
+        (("old",), dict(nargs="?", help="the older index file (build it with `build --db "
+                                        "FILE`); not with --against")),
+        (("root",), dict(nargs="?", help="only this instance and what is below it")),
+        (("--against",), dict(metavar="REF", help="compare with the design at this git "
+                                                  "revision (a branch, tag or commit): the "
+                                                  "same build is run in a temporary worktree "
+                                                  "and kept for the next time")))
     add("graph", "signal-flow edges of an instance subtree, for graph tools (networkx)",
         (("root",), dict(nargs="?", help="instance path (default: whole design)")),
         (("--format",), dict(choices=["edges", "json"], default="edges",
@@ -299,7 +304,15 @@ def run(argv: list[str]) -> int:
         elif c == "diff":
             from . import diff
 
-            diff.diff(ix, out, a.old, a.root)
+            if a.against:
+                if a.root:
+                    raise QueryError("give the older index or --against, not both")
+                old, root = diff.base_index(db.find_db(a.db), a.against), a.old
+            elif not a.old:
+                raise QueryError("diff needs the older index file or --against REF")
+            else:
+                old, root = a.old, a.root
+            diff.diff(ix, out, old, root)
         elif c == "graph":
             if a.limit == 60:
                 out.limit = 0  # a cut graph is of no use: all edges unless --limit is given

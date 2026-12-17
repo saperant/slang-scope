@@ -7,6 +7,8 @@ nothing here; changing what an assignment reads does.
 
 from __future__ import annotations
 
+import os
+
 from .core import Index, QueryError
 
 
@@ -159,7 +161,9 @@ def diff(ix: Index, out, old_path: str, root: str | None) -> None:
     except Exception as ex:
         raise QueryError(f"cannot open the older index: {ex}") from ex
     old.cwd = ix.cwd
-    out.head(f"from {old_path} (built {old.meta('built')}, tops {old.meta('tops')}) "
+    rev = old.meta("revision").split()
+    source = f"{rev[0]} ({rev[1][:12]})" if len(rev) == 2 else old_path
+    out.head(f"from {source} (built {old.meta('built')}, tops {old.meta('tops')}) "
              f"to this index (built {ix.meta('built')}, tops {ix.meta('tops')})")
     counts: dict[str, int] = {}
 
@@ -227,3 +231,66 @@ def diff(ix: Index, out, old_path: str, root: str | None) -> None:
         out.note("changes: " + ", ".join(f"{n} {tag}" for tag, n in counts.items()))
         out.note("legend: + added, - removed, ~ changed; a change inside a module is listed "
                  "once per elaboration, on its first instance")
+
+
+def base_index(ix_path: str, ref: str) -> str:
+    """An index of the design as it is at a git revision: the build this index came from,
+    run again in a temporary worktree of that revision. Kept next to the index as
+    base-<commit>-<build>.db, so that asking again costs nothing."""
+    import shutil
+    import sqlite3
+    import subprocess
+    import tempfile
+
+    from . import db, index
+
+    args, cwd, _check = db.build_recipe(ix_path)
+
+    def git(*cmd: str, where: str = cwd) -> str:
+        try:
+            done = subprocess.run(["git", "-C", where, *cmd], capture_output=True, text=True,
+                                  check=False)
+        except OSError as ex:
+            raise QueryError(f"cannot run git: {ex.strerror}") from ex
+        if done.returncode:
+            raise QueryError(f"git {' '.join(cmd)}: {done.stderr.strip() or 'failed'}")
+        return done.stdout.strip()
+
+    root = os.path.realpath(git("rev-parse", "--show-toplevel"))
+    try:
+        sha = git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    except QueryError:
+        raise QueryError(f"'{ref}' is not a git revision of {root}") from None
+    import hashlib
+
+    recipe = hashlib.sha1("\0".join([cwd, *args]).encode()).hexdigest()[:8]
+    cached = os.path.join(os.path.dirname(os.path.abspath(ix_path)),
+                          f"base-{sha[:12]}-{recipe}.db")
+    if os.path.exists(cached) and not db.is_stale_version(cached):
+        return cached
+    tmp = tempfile.mkdtemp(prefix="slang-scope-base-")
+    tree = os.path.join(tmp, "tree")
+    git("worktree", "add", "--detach", "--quiet", tree, sha)
+    here = os.getcwd()
+    try:
+        rel = os.path.relpath(os.path.realpath(cwd), root)
+        moved = [tree + a[len(root):] if a == root or a.startswith(root + os.sep) else a
+                 for a in args]
+        os.chdir(os.path.join(tree, rel))
+        try:
+            index.build(moved, cached, quiet=True)
+        except index.BuildError as ex:
+            raise QueryError(f"cannot build {ref} ({sha[:12]}): {ex}") from ex
+        finally:
+            os.chdir(here)
+        # name the files as they are in the checkout, not in the worktree that is gone
+        con = sqlite3.connect(cached)
+        con.execute("UPDATE file SET path = ? || substr(path, ?) WHERE substr(path, 1, ?) = ?",
+                    (root, len(tree) + 1, len(tree), tree))
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('revision', ?)", (f"{ref} {sha}",))
+        con.commit()
+        con.close()
+    finally:
+        git("worktree", "remove", "--force", tree)
+        shutil.rmtree(tmp, ignore_errors=True)
+    return cached
