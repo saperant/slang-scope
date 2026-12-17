@@ -102,6 +102,10 @@ def _sources(text: str, m: dict) -> list[str]:
     text = text.replace("(default)", "").strip()
     if text == "*":
         return list(m["states"]) or ["*"]
+    if text == "default" and m["states"]:
+        named = {x.strip() for t in m["transitions"] if t["from"] not in ("*", "default")
+                 for x in t["from"].replace("(default)", "").split(",")}
+        return [s for s in m["states"] if s not in named] or ["default"]
     return [s.strip() for s in text.split(",") if s.strip()] or [text]
 
 

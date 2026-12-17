@@ -389,6 +389,8 @@ class Session:
 
         self.tr = Tracer(ix)
         self._derive_depth = 0
+        self._names: dict[int, dict[int, str]] = {}
+        self._fsms: dict[int, dict] = {}
 
     # ---- values --------------------------------------------------------------------
 
@@ -473,15 +475,46 @@ class Session:
     # ---- display -------------------------------------------------------------------
 
     def enum_names(self, sym: Sym) -> dict[int, str]:
-        if not sym.type:
+        """Names for the values of a signal: its enum type's members, or for a state
+        register held in a plain vector, the named constants its transitions use."""
+        key = sym.id
+        if key in self._names:
+            return self._names[key]
+        out: dict[int, str] = {}
+        if sym.type:
+            for name, value in self.ix.q("SELECT name, min(value) FROM sym WHERE kind='enum' "
+                                         "AND type=? GROUP BY name", (sym.type,)):
+                v = literal(value)
+                if v is not None:
+                    out.setdefault(v, name)
+        if not out:
+            out = {v: n for n, v in self.state_constants(sym).items()}
+        self._names[key] = out
+        return out
+
+    def state_constants(self, sym: Sym) -> dict[str, int]:
+        """name -> value of the states of a state machine whose register is sym (found by
+        `fsm`), when they are parameters or localparams rather than enum members."""
+        from . import checks
+
+        if sym.body_id not in self._fsms:
+            self._fsms[sym.body_id] = {m.reg.id: m for m in checks.fsms(self.ix, sym.body_id)}
+        m = self._fsms[sym.body_id].get(sym.id)
+        if m is None:
             return {}
-        rows = self.ix.q("SELECT name, min(value) FROM sym WHERE kind='enum' AND type=? "
-                         "GROUP BY name", (sym.type,))
+        names = {n for n, _ in m.states}
+        for t in m.transitions:
+            names.add(t.dst)
+            names.update(x.strip() for x in t.src.replace("(default)", "").split(","))
+        if m.reset:
+            names.add(m.reset.split()[0])
         out = {}
-        for name, value in rows:
-            v = literal(value)
+        for name in names:
+            row = self.ix.one("SELECT value FROM sym WHERE body_id=? AND name=? AND kind IN "
+                              "('param','localparam','enum')", (sym.body_id, name))
+            v = literal(row[0]) if row else None
             if v is not None:
-                out.setdefault(v, name)
+                out[name] = v
         return out
 
     def show(self, node: Node, b: Bits | None) -> str:

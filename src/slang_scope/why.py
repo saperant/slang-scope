@@ -412,6 +412,9 @@ def fsm_coverage(ix: Index, out, root: str | None, wave_file: str | None,
     for body_id, members in by_body.items():
         for m in checks.fsms(ix, body_id):
             names = {literal(v): n for n, v in m.states if literal(v) is not None}
+            consts = {} if names else s.state_constants(m.reg)
+            if consts:
+                names = {v: n for n, v in consts.items()}
             for inst in members:
                 node = make_node(inst, m.reg)
                 path = s.bind.node_path(node)
@@ -432,12 +435,20 @@ def fsm_coverage(ix: Index, out, root: str | None, wave_file: str | None,
                     if prev is not None and prev_known and b.known:
                         seen_tr.setdefault((prev, name), []).append(tm)
                     prev, prev_known = name, b.known
-                states = [n for n, _ in m.states] or sorted(visits)
+                states = [n for n, _ in m.states] or [
+                    n for n, _v in sorted(consts.items(), key=lambda kv: kv[1])] or sorted(visits)
                 hit = [n for n in states if n in visits]
+                explicit = {x.strip() for tr in m.transitions if tr.src not in ("*", "default")
+                            for x in tr.src.replace("(default)", "").split(",")}
                 listed = set()
                 for tr in m.transitions:
-                    for src in ([x.strip() for x in tr.src.replace("(default)", "")
-                                 .split(",")] if tr.src != "*" else states):
+                    if tr.src == "*":
+                        srcs = states
+                    elif tr.src == "default":
+                        srcs = [n for n in states if n not in explicit]
+                    else:
+                        srcs = [x.strip() for x in tr.src.replace("(default)", "").split(",")]
+                    for src in srcs:
                         if src and src != tr.dst:
                             listed.add((src, tr.dst))
                 taken = [p for p in listed if p in seen_tr]
@@ -445,12 +456,13 @@ def fsm_coverage(ix: Index, out, root: str | None, wave_file: str | None,
                         f"{len(hit)}/{len(states)} states, {len(taken)}/{len(listed)} "
                         "transitions")
                 lines = [head]
+                wid = max([12] + [len(n) + 1 for n in states])
                 for n in states:
                     if n in visits:
-                        lines.append(f"    {n:12} entered x{len(visits[n])}, first at "
+                        lines.append(f"    {n:{wid}} entered x{len(visits[n])}, first at "
                                      f"{visits[n][0]}")
                     else:
-                        lines.append(f"    {n:12} never entered")
+                        lines.append(f"    {n:{wid}} never entered")
                 for a, b2 in sorted(listed - set(seen_tr)):
                     lines.append(f"    never taken: {a} -> {b2}")
                 odd = sorted(p for p in seen_tr if p not in listed)

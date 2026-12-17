@@ -120,3 +120,28 @@ def test_verilator_style_names(design, tmp_path):
     assert "m.g[0].q = 1 at 15" in d("value", "m.g[0].q", "--at", "15")
     assert "set by the posedge clk at 10" in d("why", "m.g[0].q", "--at", "15")
     assert "at 15" in d("value", "m.y", "--at", "15ps")
+
+
+def test_coverage_of_a_machine_with_localparam_states(design, tmp_path):
+    """PicoRV32: cpu_state is a plain vector compared with localparams."""
+    d = design({"m.sv": "module m(input logic clk, input logic go);\n"
+                        "  localparam logic [1:0] S_A = 2'd0, S_B = 2'd1, S_C = 2'd2;\n"
+                        "  logic [1:0] st;\n"
+                        "  always_ff @(posedge clk) begin\n"
+                        "    case (st)\n"
+                        "      S_A: if (go) st <= S_B;\n"
+                        "      S_B: st <= S_C;\n"
+                        "      default: st <= S_A;\n"
+                        "    endcase\n"
+                        "  end\nendmodule\n"})
+    (tmp_path / "v.vcd").write_text(
+        "$timescale 1ns $end\n$scope module tb $end\n$scope module u $end\n"
+        "$var wire 1 ! clk $end\n$var wire 1 \" go $end\n$var reg 2 # st [1:0] $end\n"
+        "$upscope $end\n$upscope $end\n$enddefinitions $end\n"
+        "#0\n0!\n1\"\nb0 #\n#10\n1!\nb1 #\n#15\n0!\n#20\n1!\nb10 #\n")
+    d("wave", "v.vcd")
+    out = d("fsm", "--cover")
+    assert "m.st  3/3 states" in out
+    assert "S_C          entered x1, first at 20" in out
+    assert "never taken: S_C -> S_A" in out
+    assert "case (st) is S_B: yes  (st = S_B (2'h1))" in d("why", "m.st", "--at", "20")
