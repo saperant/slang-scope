@@ -67,7 +67,8 @@ def test_def_unknown_name_suggests(soc):
 def test_refs_with_roles(soc):
     out = soc("refs", "fifo.count_q")
     assert "rtl/fifo.sv:23: write count_q <= '0;" in out
-    assert "rtl/fifo.sv:30: write count_q <= count_q + push_i - pop_i;" in out
+    # a line that writes and reads is shown once, with both roles
+    assert "rtl/fifo.sv:30: write+read count_q <= count_q + push_i - pop_i;" in out
     assert "rtl/fifo.sv:35: read  assign empty_o = (count_q == '0);" in out
     only_writes = soc("refs", "--role", "w", "fifo.count_q")
     assert "read" not in only_writes and only_writes.count("write") == 2
@@ -150,7 +151,7 @@ def test_files(soc):
 def test_limit_says_how_much_was_cut(soc):
     out = soc("refs", "--limit", "2", "fifo.count_q")
     assert out.count("\n") == 3
-    assert "... +2 more (raise --limit or narrow the query)" in out
+    assert "... +1 more (raise --limit or narrow the query)" in out
 
 
 def test_json_output(soc):

@@ -23,7 +23,7 @@ def rows(out: str) -> list[str]:
 def test_builds_clean(zoo):
     assert "22 instances (15 elaborations) of top zoo_top" in zoo.build_output
     assert "slang reported 0 errors, 0 warnings" in zoo.build_output
-    assert zoo("diags").strip() == ""
+    assert zoo("diags").strip() == "(no slang diagnostics)"
 
 
 def test_tree_has_every_kind_of_instance(zoo):

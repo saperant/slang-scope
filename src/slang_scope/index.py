@@ -178,7 +178,9 @@ class Indexer:
                 mtime, size = st.st_mtime, st.st_size
             except OSError:
                 mtime, size = None, None
-            self.con.execute("INSERT INTO file VALUES (?,?,?,?)", (fid, path, mtime, size))
+            digest = db.file_hash(path) if mtime is not None else None
+            self.con.execute("INSERT INTO file VALUES (?,?,?,?,?)",
+                             (fid, path, mtime, size, digest))
         return fid
 
     def buffer_file(self, buf) -> int | None:
@@ -2017,17 +2019,17 @@ def make_driver(args: list[str]):
 
 
 def command_files(args: list[str]) -> list[list]:
-    """[path, mtime, size] of the command files named in the arguments: when one of them
-    changes, the list of sources may have, so the index is stale."""
+    """[path, mtime, size, hash] of the command files named in the arguments: when one of
+    them changes, the list of sources may have, so the index is stale."""
     out = []
     for n, a in enumerate(args[:-1]):
         if a in ("-f", "-F", "-C"):
             path = os.path.abspath(args[n + 1])
             try:
                 st = os.stat(path)
-                out.append([path, st.st_mtime, st.st_size])
+                out.append([path, st.st_mtime, st.st_size, db.file_hash(path)])
             except OSError:
-                out.append([path, None, None])
+                out.append([path, None, None, None])
     return out
 
 

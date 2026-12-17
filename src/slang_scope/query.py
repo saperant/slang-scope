@@ -26,6 +26,7 @@ class Output:
         self.n_rows = 0
         self.notes: list[str] = []
         self.raw: str | None = None  # a complete document to print as it is
+        self.extra: dict = {}  # more top-level keys of the JSON document
 
     def head(self, text: str) -> None:
         self.items.append(("head", text, None))
@@ -49,6 +50,10 @@ class Output:
             return self.raw
         if self.as_json:
             doc = {"results": [d for kind, _, d in self.items if kind == "row"]}
+            heads = [text for kind, text, _ in self.items if kind == "head"]
+            if heads:
+                doc["head"] = heads
+            doc.update(self.extra)
             if hidden:
                 doc["truncated"] = hidden
             if self.notes:
@@ -66,6 +71,11 @@ class Output:
 
 def status(ix: Index, out: Output) -> None:
     m = ix.meta
+    info: dict = {"built": m("built"), "version": m("version"), "pyslang": m("pyslang"),
+                  "cwd": m("cwd"), "args": m("args"), "tops": m("tops").split(),
+                  "errors": int(m("errors", "0") or 0),
+                  "warnings": int(m("warnings", "0") or 0)}
+    out.extra["status"] = info
     out.head(f"index built {m('built')} by slang-scope {m('version')} (pyslang {m('pyslang')})")
     args = m("args")
     out.head(f"cwd: {m('cwd')}")
@@ -75,12 +85,14 @@ def status(ix: Index, out: Output) -> None:
     out.head(f"tops: {tops_text(ix)}")
     counts = {t: ix.one(f"SELECT count(*) FROM {t}")[0]
               for t in ("file", "def", "body", "inst", "sym", "proc", "flow", "ref")}
+    info["counts"] = counts
     out.head("files {file}, definitions {def}, elaborated bodies {body}, instances {inst}, "
              "symbols {sym}, processes {proc}, assignments {flow}, references {ref}"
              .format(**counts))
     out.head(f"slang diagnostics: {m('errors')} errors, {m('warnings')} warnings "
              f"(see `slang-scope diags`)")
     problems = m("load_problems").splitlines()
+    info["load_problems"] = [p.removeprefix("error: ") for p in problems]
     if problems:
         out.head(f"INCOMPLETE: slang could not load {len(problems)} inputs:")
         for p in problems[:10]:
@@ -88,6 +100,8 @@ def status(ix: Index, out: Output) -> None:
         if len(problems) > 10:
             out.head(f"  ... +{len(problems) - 10} more")
     n_bb = ix.one("SELECT count(*) FROM child WHERE child_body IS NULL")[0]
+    info["black_boxes"] = {r[0]: r[1] for r in ix.q(
+        "SELECT def_name, count(*) FROM child WHERE child_body IS NULL GROUP BY def_name")}
     if n_bb:
         names = ix.q("SELECT def_name, count(*) FROM child WHERE child_body IS NULL "
                      "GROUP BY def_name ORDER BY 2 DESC LIMIT 8")
@@ -95,13 +109,19 @@ def status(ix: Index, out: Output) -> None:
                  + ", ".join(f"{r[0]} x{r[1]}" for r in names))
     n_bind = ix.one("SELECT count(DISTINCT file_id || ':' || line), count(*) FROM child "
                     "WHERE bind IS NOT NULL")
+    info["binds"] = {"directives": n_bind[0], "instances": 0}
     if n_bind[1]:
         n_inst = ix.one("SELECT count(*) FROM inst i JOIN child c ON c.id=i.child_id "
                         "WHERE c.bind IS NOT NULL")[0]
+        info["binds"]["instances"] = n_inst
         out.head(f"binds: {n_bind[0]} directives created {n_inst} instances "
                  "(see `slang-scope binds`)")
     unused = ix.q("SELECT name FROM def d WHERE kind!='package' AND NOT EXISTS "
                   "(SELECT 1 FROM body b WHERE b.def_name=d.name) ORDER BY name")
+    info["not_elaborated"] = [r[0] for r in unused]
+    info["dead_branches"] = int(m("dead_branches", "0") or 0)
+    info["self_check"] = m("selfcheck") or None
+    info["index_warnings"] = m("index_warnings").splitlines()
     if unused:
         out.head(f"not elaborated (outside every top): {len(unused)} definitions, e.g. "
                  + ", ".join(r[0] for r in unused[:6]))
@@ -114,6 +134,7 @@ def status(ix: Index, out: Output) -> None:
     if warns:
         out.head(f"index warnings: {len(warns.splitlines())}; first: {warns.splitlines()[0]}")
     stale = db.stale_files(ix.con)
+    info["stale"] = stale
     if stale:
         out.head(f"STALE: sources changed since the build, e.g. {stale[0]}: rebuild")
 
@@ -156,6 +177,9 @@ def diags(ix: Index, out: Output, errors_only: bool, pattern: str | None) -> Non
     for sev, code, msg, fid, line in ix.q(sql, tuple(args)):
         out.row(f"{ix.at(fid, line)}: {sev} [{code}] {msg}",
                 file=ix.file(fid), line=line, severity=sev, code=code, message=msg)
+    if not out.n_rows:
+        what = "errors" if errors_only else "diagnostics"
+        out.note(f"(no slang {what}" + (f" matching '{pattern}'" if pattern else "") + ")")
 
 
 # ----------------------------------------------------------------- definitions
@@ -240,13 +264,12 @@ def define(ix: Index, out: Output, name: str) -> None:
         out.row(f"{ix.at(fid, line)}: macro `{n}{params or ''} {body}".rstrip(),
                 file=ix.file(fid), line=line, kind="macro", name=n, body=body)
     if not out.n_rows:
-        raise QueryError(f"nothing named '{name}'" + ix.suggest(name))
+        raise ix.not_found(f"nothing named '{name}'", name)
 
 
 def refs(ix: Index, out: Output, name: str, role: str | None) -> None:
     seen: set = set()
     typed: set = set()
-    lines: set = set()
     syms = lookup_syms(ix, name)
     groups = sym_groups(ix, syms)
     if len(groups) > 1 and "*" not in name:
@@ -255,6 +278,7 @@ def refs(ix: Index, out: Output, name: str, role: str | None) -> None:
                  + ", ".join(owner(ix, g[0]) for g in groups[:8])
                  + (" ..." if len(groups) > 8 else ""))
     ids = [s.id for s in syms]
+    by_line: dict[tuple, list] = {}  # (file, line) -> [first column, roles in order]
     for chunk in range(0, len(ids), 500):
         part = ids[chunk:chunk + 500]
         marks = ",".join("?" * len(part))
@@ -267,11 +291,15 @@ def refs(ix: Index, out: Output, name: str, role: str | None) -> None:
                 continue
             seen.add((fid, line, col))
             typed.add((fid, line))
-            if (fid, line, r) in lines:
-                continue  # several uses on one line: the line is shown once
-            lines.add((fid, line, r))
-            out.row(f"{ix.at(fid, line)}: {ROLE_TEXT.get(r, r):5} {ix.src(fid, line)}",
-                    file=ix.file(fid), line=line, col=col, role=ROLE_TEXT.get(r, r))
+            got = by_line.setdefault((fid, line), [col, []])
+            if r not in got[1]:
+                got[1].append(r)  # several uses on one line: the line is shown once
+    for (fid, line), (col, rs) in sorted(by_line.items()):
+        if len(rs) > 1 and "x" in rs:
+            rs = [r for r in rs if r != "x"]  # "other use" says nothing next to a real role
+        names = [ROLE_TEXT.get(r, r) for r in rs]
+        out.row(f"{ix.at(fid, line)}: {'+'.join(names):5} {ix.src(fid, line)}",
+                file=ix.file(fid), line=line, col=col, role=names[0], roles=names)
     if not role:
         # variables and ports declared with a typedef count as uses of it
         for s, _group in groups:
@@ -317,7 +345,7 @@ def refs(ix: Index, out: Output, name: str, role: str | None) -> None:
             raise QueryError(f"'{name}' is declared but the index holds no references to it "
                              "(code that is not elaborated is not searched: a text search "
                              "covers that)")
-        raise QueryError(f"nothing named '{name}'" + ix.suggest(name))
+        raise ix.not_found(f"nothing named '{name}'", name)
 
 
 # ------------------------------------------------------------------- hierarchy
@@ -337,7 +365,7 @@ def insts(ix: Index, out: Output, name: str) -> None:
         if ix.one("SELECT 1 FROM def WHERE name=?", (name,)):
             raise QueryError(f"'{name}' is defined but never instantiated under the tops "
                              f"({tops_text(ix)})")
-        raise QueryError(f"no instance or module matches '{name}'")
+        raise ix.not_found(f"no instance or module matches '{name}'", name, instances_only=True)
     bodies = {i.body_id for i in found if i.body_id is not None}
     psets = {tuple((p.name, p.value) for p in ix.params(b)) for b in bodies}
     head = f"{len(found)} instances, {len(bodies)} distinct elaborations"
@@ -380,7 +408,7 @@ def tree(ix: Index, out: Output, path: str | None, depth: int) -> None:
     if path:
         roots = ix.find_insts(path)
         if not roots:
-            raise QueryError(f"no instance or module matches '{path}'")
+            raise ix.not_found(f"no instance or module matches '{path}'", path, instances_only=True)
         if len({r.body_id for r in roots}) > 1 and ix.inst_by_path(path) is None:
             out.note(f"note: {len(roots)} instances match; showing {roots[0].path}")
         roots = roots[:1]
@@ -602,7 +630,7 @@ def show(ix: Index, out: Output, spec: str) -> None:
     found = ix.find_insts(spec)
     if found:
         return show_instance(ix, out, found[0])
-    raise QueryError(f"nothing named '{spec}'" + ix.suggest(spec))
+    raise ix.not_found(f"nothing named '{spec}'", spec)
 
 
 def outline_body(ix: Index, out: Output, name: str, body_id: int, n_bodies: int) -> None:
@@ -674,7 +702,8 @@ def outline(ix: Index, out: Output, name: str) -> None:
     hits = [(fid, path) for fid, path in ix.q("SELECT id, path FROM file")
             if path.endswith(name) or ix.file(fid) == name]
     if not hits:
-        raise QueryError(f"no module, package or file matches '{name}'")
+        raise ix.not_found(f"no module, package or file matches '{name}'", name,
+                           instances_only=True)
     for fid, _ in hits:
         defs = ix.q("SELECT name, kind, line, end_line FROM def WHERE file_id=? ORDER BY line",
                     (fid,))
@@ -851,7 +880,7 @@ def asserts(ix: Index, out: Output, root: str | None) -> None:
     if root:
         found = ix.find_insts(root)
         if not found:
-            raise QueryError(f"no instance or module matches '{root}'")
+            raise ix.not_found(f"no instance or module matches '{root}'", root, instances_only=True)
         if len(found) > 1 and ix.inst_by_path(root) is None:
             out.note(f"note: {len(found)} instances match; showing those below {found[0].path}")
         start = Instance(d, found[0])
@@ -880,7 +909,7 @@ def regs(ix: Index, out: Output, root: str | None, roots: bool,
     if root:
         found = ix.find_insts(root)
         if not found:
-            raise QueryError(f"no instance or module matches '{root}'")
+            raise ix.not_found(f"no instance or module matches '{root}'", root, instances_only=True)
         if len(found) > 1 and ix.inst_by_path(root) is None:
             out.note(f"note: {len(found)} instances match; showing those below {found[0].path}")
         start = Instance(d, found[0])
@@ -1021,7 +1050,7 @@ def fsm(ix: Index, out: Output, root: str | None) -> None:
     """State machines below an instance: states, reset state, transitions."""
     from . import checks
 
-    insts, note = checks.scope_insts(ix, root)
+    insts, note = checks.scope_insts(ix, root, every_match=True)
     first: dict[int, list] = {}
     for i in insts:
         if i.body_id is not None:
@@ -1069,7 +1098,8 @@ def graph(ix: Index, out: Output, root: str | None, fmt: str, clocks: bool, no_b
 
     d = Design.of(ix)
     if root and ix.inst_by_path(root) is None:
-        raise QueryError(f"no instance at '{root}' (graph needs a full instance path)")
+        raise ix.not_found(f"no instance at '{root}' (graph needs a full instance path)", root,
+                           instances_only=True)
     kw = dict(clocks=clocks, binds=not no_binds, bits=bits)
     if fmt == "json":
         import json

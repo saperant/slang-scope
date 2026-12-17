@@ -296,12 +296,22 @@ def run(argv: list[str]) -> int:
             query.sql(ix, out, a.statement)
         elif c == "schema":
             query.schema(ix, out)
-        if c not in ("status", "schema") and not a.json:
+        if c not in ("status", "schema"):
             stale = db.stale_files(ix.con, 1)
-            if stale:
+            if stale and a.json:
+                out.extra["stale"] = stale
+            elif stale:
                 print(f"slang-scope: warning: index is stale ({stale[0]} changed); rebuild",
                       file=sys.stderr)
     except (QueryError, db.IndexError_) as ex:
+        if a.json:
+            import json
+
+            doc = {"error": str(ex)}
+            for key in ("candidates", "suggestions"):
+                if getattr(ex, key, None):
+                    doc[key] = getattr(ex, key)
+            print(json.dumps(doc, indent=1))
         print(f"slang-scope: {ex}", file=sys.stderr)
         return 1
     text = out.render()

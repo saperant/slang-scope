@@ -17,7 +17,16 @@ SELECT = re.compile(
 
 
 class QueryError(Exception):
-    """A query that cannot be answered as asked. The message is meant for the caller."""
+    """A query that cannot be answered as asked. The message is meant for the caller.
+
+    candidates: the names an ambiguous name could mean; suggestions: names close to one
+    that matched nothing. Both go into the JSON error document as they are."""
+
+    def __init__(self, message: str, *, candidates: list | None = None,
+                 suggestions: list | None = None):
+        super().__init__(message)
+        self.candidates = candidates or []
+        self.suggestions = suggestions or []
 
 
 @dataclass(frozen=True)
@@ -435,7 +444,7 @@ class Index:
         """Resolve to exactly one node or explain why not."""
         nodes, _ = self.find_signals(spec)
         if not nodes:
-            raise QueryError(f"no signal matches '{spec}'" + self.suggest(spec))
+            raise self.not_found(f"no signal matches '{spec}'", spec)
         distinct = {(n.sym.body_id, n.sym.rel) for n in nodes}
         if len(distinct) > 1:
             lines = [f"'{spec}' is ambiguous, {len(distinct)} candidates:"]
@@ -444,7 +453,9 @@ class Index:
                 lines.append(f"  {n.path}  ({n.inst.def_name}, {where})")
             if len(nodes) > 15:
                 lines.append(f"  ... +{len(nodes) - 15} more")
-            raise QueryError("\n".join(lines))
+            raise QueryError("\n".join(lines), candidates=[
+                {"path": n.path, "module": n.inst.def_name, "file": self.file(n.sym.file_id),
+                 "line": n.sym.line} for n in nodes])
         node = nodes[0]
         note = None
         n_inst = self.one("SELECT n_inst FROM body WHERE id=?", (node.sym.body_id,))[0]
@@ -454,16 +465,63 @@ class Index:
                     f"using {node.inst.path}")
         return node, note
 
-    def suggest(self, spec: str) -> str:
+    def suggestions(self, spec: str, *, instances_only: bool = False) -> list[str]:
+        """Names close to one that matched nothing. Below an instance that exists, the
+        children and symbols of that instance whose names are close, as full paths; else
+        symbol, module and instance names that contain or resemble the last part."""
+        import difflib
+
+        spec = spec.replace("\\", "").strip()
+        got = self.resolve_abs(spec)
+        if got and got[2]:
+            inst, _sym, rest = got
+            head = re.split(r"[\[.]", rest)[0]
+            names = [r[0] for r in self.q("SELECT name FROM inst WHERE parent=?", (inst.id,))]
+            if not instances_only and inst.body_id is not None:
+                names += [r[0] for r in self.q(
+                    "SELECT DISTINCT rel FROM sym WHERE body_id=? AND kind IN "
+                    "('net','var','param','localparam') AND rel NOT LIKE '%.%'",
+                    (inst.body_id,))]
+            close = difflib.get_close_matches(head, names, n=6, cutoff=0.6)
+            close += [n for n in names if head and head.lower() in n.lower()
+                      and n not in close][:6 - len(close)]
+            return [f"{inst.path}.{n}" for n in close]
         tail = re.split(r"[\[.]", spec.rsplit(".", 1)[-1])[0] or spec
+        if instances_only:
+            rows = self.q("SELECT DISTINCT def_name FROM inst WHERE def_name LIKE ? "
+                          "UNION SELECT path FROM inst WHERE name LIKE ? AND depth<=1 LIMIT 6",
+                          (f"%{tail}%", f"%{tail}%"))
+            got = [r[0] for r in rows]
+            if not got:
+                names = [r[0] for r in self.q("SELECT DISTINCT def_name FROM inst")]
+                names += [r[0] for r in self.q("SELECT path FROM inst WHERE depth=0")]
+                got = difflib.get_close_matches(tail, names, n=6, cutoff=0.6)
+            return got
         rows = self.q("SELECT DISTINCT name FROM sym WHERE name LIKE ? LIMIT 6",
                       (f"%{tail}%",))
-        if not rows:
-            got = self.resolve_abs(spec)
-            if got and got[2]:
-                return f" ('{got[0].path}' is an instance, but it has no symbol '{got[2]}')"
-            return ""
-        return "; similar names: " + ", ".join(r[0] for r in rows)
+        got = [r[0] for r in rows]
+        if not got:
+            names = [r[0] for r in self.q("SELECT DISTINCT name FROM sym")]
+            got = difflib.get_close_matches(tail, names, n=6, cutoff=0.7)
+        return got
+
+    def suggest(self, spec: str) -> str:
+        got = self.suggestions(spec)
+        if got:
+            return "; did you mean: " + ", ".join(got)
+        found = self.resolve_abs(spec.replace("\\", "").strip())
+        if found and found[2]:
+            return f" ('{found[0].path}' is an instance, but it has no symbol '{found[2]}')"
+        return ""
+
+    def not_found(self, message: str, spec: str, *, instances_only: bool = False) -> QueryError:
+        """A QueryError for a name that matched nothing, with the close names in it."""
+        got = self.suggestions(spec, instances_only=instances_only)
+        if got:
+            message += "; did you mean: " + ", ".join(got)
+        elif not instances_only:
+            message += self.suggest(spec)
+        return QueryError(message, suggestions=got)
 
     def find_insts(self, spec: str) -> list[Inst]:
         inst = self.inst_by_path(spec)

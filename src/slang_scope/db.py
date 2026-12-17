@@ -5,14 +5,16 @@ from __future__ import annotations
 import os
 import sqlite3
 
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"
 DEFAULT_DB = os.path.join(".slang-scope", "index.db")
 
 SCHEMA = """
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
 
--- Source files that took part in the build.
-CREATE TABLE file(id INTEGER PRIMARY KEY, path TEXT UNIQUE, mtime REAL, size INTEGER);
+-- Source files that took part in the build. hash is the SHA-1 of the contents, so that a
+-- file whose time changed but whose contents did not (touch, git checkout) is not stale.
+CREATE TABLE file(id INTEGER PRIMARY KEY, path TEXT UNIQUE, mtime REAL, size INTEGER,
+                  hash TEXT);
 
 -- Definitions as written in source: module / interface / program / package.
 CREATE TABLE def(id INTEGER PRIMARY KEY, name TEXT, kind TEXT, file_id INTEGER, line INTEGER,
@@ -224,16 +226,28 @@ def open_ro(path: str | None) -> sqlite3.Connection:
     return con
 
 
+def file_hash(path: str) -> str | None:
+    """SHA-1 of a file's contents, None when it cannot be read."""
+    import hashlib
+
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha1(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
 def stale_files(con: sqlite3.Connection, limit: int = 3) -> list[str]:
-    """Source files and command files that changed (or vanished) after the build."""
+    """Source files and command files whose contents changed (or that vanished) after the
+    build. A file whose time changed but whose size and hash did not is not stale."""
     import json
 
     out = []
-    rows = list(con.execute("SELECT path, mtime, size FROM file"))
+    rows = [tuple(r) for r in con.execute("SELECT path, mtime, size, hash FROM file")]
     extra = con.execute("SELECT value FROM meta WHERE key='inputs'").fetchone()
     if extra and extra[0]:
-        rows += [tuple(r) for r in json.loads(extra[0])]
-    for path, mtime, size in rows:
+        rows += [(tuple(r) + (None,))[:4] for r in json.loads(extra[0])]
+    for path, mtime, size, digest in rows:
         if mtime is None:
             continue  # not a file at build time either (a buffer slang made for -D)
         try:
@@ -241,7 +255,8 @@ def stale_files(con: sqlite3.Connection, limit: int = 3) -> list[str]:
         except OSError:
             out.append(path)
         else:
-            if st.st_mtime != mtime or st.st_size != size:
+            if st.st_size != size or (st.st_mtime != mtime
+                                      and (digest is None or file_hash(path) != digest)):
                 out.append(path)
         if len(out) >= limit:
             break

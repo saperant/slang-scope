@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .core import Index, Inst, Node, QueryError, Sym, make_node, overlaps
+from .core import Index, Inst, Node, Sym, make_node, overlaps
 from .trace import Tracer
 
 UNKNOWN = "?"
@@ -19,15 +19,27 @@ PROCEDURAL = ("always", "always_comb", "always_latch", "always_ff", "initial", "
               "function", "task")
 
 
-def scope_insts(ix: Index, root: str | None) -> tuple[list[Inst], str | None]:
+def scope_insts(ix: Index, root: str | None, *, every_match: bool = False
+                ) -> tuple[list[Inst], str | None]:
     """The instances a command looks at: one instance and everything below it, or the
-    whole design. Returns them with a note when the name matched several instances."""
+    whole design. Returns them with a note when the name matched several instances.
+    every_match: when the name is a module (or a pattern), take every instance it matches
+    and what is below each, with no note."""
     if not root:
         return [Inst(*r) for r in ix.q("SELECT * FROM inst ORDER BY id")], None
     found = ix.find_insts(root)
     if not found:
-        raise QueryError(f"no instance or module matches '{root}'")
+        raise ix.not_found(f"no instance or module matches '{root}'", root, instances_only=True)
     note = None
+    if every_match and len(found) > 1:
+        seen: dict[int, Inst] = {}
+        for top in found:
+            if top.id in seen:
+                continue
+            for r in ix.q("SELECT * FROM inst WHERE id=? OR substr(path, 1, ?)=?",
+                          (top.id, len(top.path) + 1, top.path + ".")):
+                seen.setdefault(r[0], Inst(*r))
+        return [seen[k] for k in sorted(seen)], None
     if len(found) > 1 and ix.inst_by_path(root) is None:
         note = f"note: {len(found)} instances match; showing those below {found[0].path}"
     top = found[0]
