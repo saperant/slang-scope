@@ -1,5 +1,13 @@
 # slang-scope
 
+> **slang-scope has moved to [saperant/hdl-scope](https://github.com/saperant/hdl-scope/tree/main/packages/slang-scope).**
+> Development, issues and releases continue there, with this repository's history. The code
+> here stays as it was at the move. To install from the new place:
+>
+> ```
+> uv tool install 'git+https://github.com/saperant/hdl-scope#subdirectory=packages/slang-scope'
+> ```
+
 Cscope-style exploration of SystemVerilog / Verilog RTL, built on
 [slang](https://github.com/MikePopoloski/slang) and meant for AI agents working in large
 code bases.
